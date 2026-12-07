@@ -36,14 +36,24 @@ let piHost: Promise<AiRunHost> | null = null;
 export function loadPiAiHost(dataDir: string): Promise<AiRunHost> {
   if (piHost) return piHost;
   const load: Promise<AiRunHost> = import("../pi/host")
+    .catch((error) => {
+      // Bun keeps a module that failed to load (a dependency missing while
+      // its folder was still being written, say) for the life of the
+      // process: importing it again replays the same error, so the rows say
+      // what does help.
+      const cause = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `The AI runtime did not load (${cause.split("\n")[0]!.trim().slice(0, 160)}). Restart the app to load it`,
+        { cause: error },
+      );
+    })
     .then(({ createPiAiHost }) => createPiAiHost({
       appKind: remoteAppKind(),
       dataDir,
     }))
     .catch((error) => {
-      // A failed import is not kept: one that failed at startup (a dependency
-      // folder still being written, a file held open by a scanner) would
-      // otherwise fail every later request until the app restarts.
+      // Not kept, so the next request tries again: setting the runtime up can
+      // fail for a moment where its import cannot.
       if (piHost === load) piHost = null;
       throw error;
     });

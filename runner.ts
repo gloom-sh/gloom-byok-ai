@@ -214,7 +214,7 @@ function acceptCatalog(catalog: AiRuntimeCatalog): void {
 
 function failureMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  return message.split("\n")[0]!.trim().replace(/[.\s]+$/, "").slice(0, 200) || "unknown error";
+  return message.split("\n")[0]!.trim().replace(/[.\s]+$/, "").slice(0, 300) || "unknown error";
 }
 
 /**
