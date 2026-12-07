@@ -228,7 +228,7 @@ function providerErrorBody(raw: string): { message: string; code?: string } | nu
  * provider's own reason (out of a JSON error body when there is one) with its
  * status, and anything that looks like a credential redacted.
  */
-export function providerFailureMessage(value: unknown): string {
+function providerFailureMessage(value: unknown): string {
   const raw = (value instanceof Error ? value.message : typeof value === "string" ? value : "").trim();
   if (!raw) return "The AI provider ended the request without an answer.";
   const body = providerErrorBody(raw);
