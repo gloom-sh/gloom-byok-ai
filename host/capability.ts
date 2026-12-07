@@ -132,6 +132,16 @@ export function createAiRunnerCapability(
         if (!aiHost.disconnect) throw new Error("In-app AI account disconnection is unavailable.");
         return aiHost.disconnect(providerId);
       }, "action"),
+      // The key arrives here and goes no further than the credential store:
+      // what returns is the catalog, and errors never quote it.
+      saveApiKey: op(async (input: any) => {
+        const aiHost = await getHost();
+        const providerId = await requireCatalogProvider(input.providerId);
+        const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
+        if (!apiKey) throw new Error("Paste an API key to save.");
+        if (!aiHost.saveApiKey) throw new Error("Adding an AI API key is unavailable.");
+        return aiHost.saveApiKey(providerId, apiKey);
+      }, "action"),
       checkProviderStatus: op(async (input: any) => {
         const aiHost = await getHost();
         const providerId = await requireCatalogProvider(input.providerId);

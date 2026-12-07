@@ -11,6 +11,7 @@ import type {
 } from "gloomberb/remote";
 import type { AiProviderId } from "../providers";
 import { normalizeAiAgentHistory } from "../agent-history";
+import { apiKeyPage, canEnterApiKey, verifyApiKey } from "./api-key";
 import {
   AiRunCancelledError,
   type AiAuthProgressEvent,
@@ -70,11 +71,18 @@ type RemoteRequestSender = (
   options: { dataDir: string; appKind?: RemoteAppKind },
 ) => Promise<RemoteControlResponse>;
 
+/** What Pi names a key kept in its credential store, rather than read from the environment. */
+const STORED_KEY_SOURCE = "stored credential";
+
 function connectionLabel(provider: PiProviderSummary): string {
   if (provider.connection.state === "connected") {
+    if (provider.connection.source === STORED_KEY_SOURCE) return "Connected with an API key saved in Gloom";
+    if (provider.connection.origin === "external" && provider.connection.source) {
+      return `Connected with ${provider.connection.source}, managed outside Gloom`;
+    }
     return provider.connection.source
       ? `Connected with ${provider.connection.source}`
-      : "Connected in Gloomberb";
+      : "Connected in Gloom";
   }
   if (provider.connection.state === "error") return provider.connection.message;
   return "Not connected.";
@@ -87,8 +95,8 @@ function canDisconnectProvider(provider: PiProviderSummary): boolean {
 function externalCredentialMessage(provider: PiProviderSummary): string {
   const source = provider.connection.state === "connected" ? provider.connection.source : undefined;
   return source
-    ? `${provider.name} is connected with ${source}, which is managed outside Gloomberb. Remove it from that environment to disconnect.`
-    : `${provider.name} is connected with a credential managed outside Gloomberb.`;
+    ? `${provider.name} is connected with ${source}, which is managed outside Gloom. Remove it from that environment to disconnect.`
+    : `${provider.name} is connected with a credential managed outside Gloom.`;
 }
 
 export function toAiRuntimeCatalog(catalog: PiCatalog): AiRuntimeCatalog {
@@ -119,14 +127,16 @@ export function toAiRuntimeCatalog(catalog: PiCatalog): AiRuntimeCatalog {
             ? {
                 credentialSource: provider.connection.source,
                 credentialOrigin: provider.connection.origin,
+                credentialType: provider.connection.type,
               }
             : {}),
-          authMethods: provider.authMethods.map((method) => ({
-            ...method,
-            // Secret entry needs a masked renderer interaction. Until that
-            // exists, API keys are resolved from Pi's store or environment.
-            canLogin: method.type === "oauth" && method.canLogin,
-          })),
+          authMethods: provider.authMethods.map((method) => {
+            if (method.type === "oauth") return { ...method };
+            // A key is taken in the app only where Gloom can check it before
+            // saving it; others are still read from the environment.
+            const keyPage = method.canLogin ? apiKeyPage(provider.id) : undefined;
+            return { ...method, canLogin: keyPage !== undefined, ...(keyPage ? { keyPage } : {}) };
+          }),
           canLogin: loginMethod !== undefined,
           canDisconnect: canDisconnectProvider(provider),
           loginType: loginMethod?.type,
@@ -392,6 +402,8 @@ export interface CreatePiAiHostOptions {
   openExternal?: (url: string) => Promise<void>;
   runtime?: PiAiRuntime;
   sendRemoteRequest?: RemoteRequestSender;
+  /** What checks an API key with its provider before it is saved. */
+  fetch?: typeof fetch;
 }
 
 export function createPiAiHost(options: CreatePiAiHostOptions): AiRunHost {
@@ -415,9 +427,9 @@ export function createPiAiHost(options: CreatePiAiHostOptions): AiRunHost {
           method.type === requestedType && method.canLogin
         ));
         if (!loginMethod || loginMethod.type !== "oauth") {
-          throw new Error(
-            `${summary.label} does not offer an in-app browser sign-in flow. Configure its API key in the environment or Pi credential store.`,
-          );
+          throw new Error(canEnterApiKey(providerId)
+            ? `${summary.label} does not offer an in-app browser sign-in flow. Add its API key in AI settings or the environment.`
+            : `${summary.label} does not offer an in-app browser sign-in flow. Configure its API key in the environment or Pi credential store.`);
         }
         let browserLaunch: Promise<void> | null = null;
         let rejectBrowserLaunch: (error: Error) => void = () => {};
@@ -465,6 +477,27 @@ export function createPiAiHost(options: CreatePiAiHostOptions): AiRunHost {
         throw new Error(externalCredentialMessage(summary));
       }
       await runtime.logout(providerId);
+      return getCatalog();
+    },
+    async saveApiKey(providerId, apiKey) {
+      const summary = await runtime.getProviderSummary(providerId);
+      const method = summary.authMethods.find((entry) => entry.type === "api_key" && entry.canLogin);
+      if (!method || !canEnterApiKey(providerId)) {
+        throw new Error(`${summary.label} does not take an API key in Gloom.`);
+      }
+      const key = apiKey.trim();
+      if (!key) throw new Error("Paste an API key to save.");
+      await verifyApiKey(providerId, summary.label, key, { fetch: options.fetch });
+      // Pi's own API-key login stores it: it asks for the key and saves what it
+      // is given, so the credential file keeps Pi's format for the CLI.
+      await runtime.login({ providerId, type: "api_key" }, {
+        notify() {},
+        prompt(prompt) {
+          return prompt.type === "secret"
+            ? Promise.resolve(key)
+            : Promise.reject(new Error(`${summary.label} asked for more than an API key.`));
+        },
+      });
       return getCatalog();
     },
     async checkStatus(providerId) {

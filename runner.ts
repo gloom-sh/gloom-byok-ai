@@ -67,9 +67,12 @@ export interface AiRuntimeAuthMethod {
   label: string;
   /**
    * True only when the current renderer-neutral host can complete this method
-   * without exposing a credential in an unmasked field.
+   * without exposing a credential in an unmasked field. For an API key, that
+   * is a key Gloom can check before saving it, entered in a masked field.
    */
   canLogin: boolean;
+  /** For an API key that can be added in the app: where to make one. */
+  keyPage?: string;
 }
 
 export interface AiRuntimeAccount {
@@ -79,6 +82,8 @@ export interface AiRuntimeAccount {
   connectionLabel: string;
   credentialSource?: string;
   credentialOrigin?: AiCredentialOrigin;
+  /** What the provider is connected with: a sign-in or an API key. */
+  credentialType?: AiRuntimeAuthType;
   authMethods: AiRuntimeAuthMethod[];
   canLogin: boolean;
   canDisconnect: boolean;
@@ -119,6 +124,8 @@ export interface AiRunHost {
     onAuthEvent?: (event: AiAuthProgressEvent) => void,
   ): Promise<AiRuntimeCatalog>;
   disconnect?(providerId: AiProviderId): Promise<AiRuntimeCatalog>;
+  /** Checks an API key with the provider and saves it; throws a one-line reason that never quotes the key. */
+  saveApiKey?(providerId: AiProviderId, apiKey: string): Promise<AiRuntimeCatalog>;
 }
 
 export interface AiProviderStatusResult {
@@ -448,6 +455,19 @@ export async function disconnectAiRuntimeProvider(providerId: string): Promise<A
     throw new Error("In-app AI account disconnection is unavailable in this renderer.");
   }
   acceptCatalog(await configuredHost.disconnect(canonicalProviderId(providerId)));
+  return getAiRuntimeCatalog();
+}
+
+/**
+ * Checks `apiKey` with the provider and saves it in the credential store. On
+ * the desktop it goes to the Bun process over `ai.runner` and nowhere else;
+ * only the catalog, which never holds a key, comes back.
+ */
+export async function saveAiRuntimeApiKey(providerId: string, apiKey: string): Promise<AiRuntimeCatalog> {
+  if (!configuredHost?.saveApiKey) {
+    throw new Error("Adding an AI API key is unavailable in this renderer.");
+  }
+  acceptCatalog(await configuredHost.saveApiKey(canonicalProviderId(providerId), apiKey));
   return getAiRuntimeCatalog();
 }
 

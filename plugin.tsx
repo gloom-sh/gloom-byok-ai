@@ -5,6 +5,7 @@ import type {
   GloomPlugin,
   GloomPluginContext,
   PaneSettingActionContext,
+  PaneSettingsContext,
 } from "gloomberb/types/plugin";
 import { getPluginPaneStateValue } from "gloomberb/react";
 import {
@@ -34,6 +35,7 @@ import {
   getAiRuntimeCatalog,
   getAiRuntimeCatalogLoad,
   retryAiRuntimeCatalog,
+  saveAiRuntimeApiKey,
   subscribeAiRuntimeCatalog,
 } from "./runner";
 import {
@@ -88,7 +90,7 @@ function modelSettingOrFallback(
   return savedModelId?.trim() ?? "";
 }
 
-function settingsProviders(providers: readonly AiProvider[]) {
+function settingsProviders(providers: readonly AiProvider[], keysHere: boolean) {
   const accounts = new Map(
     getAiRuntimeCatalog().accounts.map((account) => [account.providerId, account] as const),
   );
@@ -102,6 +104,7 @@ function settingsProviders(providers: readonly AiProvider[]) {
         : provider.status === "check_failed" && provider.unavailableReason
           ? provider.unavailableReason
         : accounts.get(provider.id)?.canLogin
+          || (keysHere && accounts.get(provider.id)?.authMethods.some((method) => method.type === "api_key" && method.canLogin))
           ? `${provider.name} can be connected here.`
           : accounts.get(provider.id)?.authMethods.some((method) => method.type === "api_key")
             ? `${provider.name} needs an API key supplied through its standard environment variable.`
@@ -149,90 +152,183 @@ function sayOnRow(
   if (toast) context.notify(toast);
 }
 
-function accountSettingRows(providerIds: ReadonlySet<string>): AiAccountSettingRow[] {
-  return getAiRuntimeCatalog().accounts
-    .filter((account) => (
-      providerIds.has(account.providerId)
-      && (account.canLogin || account.canDisconnect)
-    ))
-    .map((account) => {
-      const disconnectable = account.canDisconnect;
-      return {
+/** Newer hosts ask for a secret in a masked field over the settings; declared here so older ones still load the plugin. */
+/**
+ * Whether this app's settings can ask for a key in a masked field: newer hosts
+ * say so on the settings context, older ones leave it unset. Without it the
+ * API key rows are not listed and keys come from the environment, as before.
+ */
+function canPromptSecret(context: PaneSettingsContext): boolean {
+  return (context as PaneSettingsContext & { canPromptSecret?: boolean }).canPromptSecret === true;
+}
+
+type SecretPromptContext = RowNoteContext & {
+  promptSecret?(prompt: { title: string; description?: string; placeholder?: string }): Promise<string | null>;
+};
+
+type AiRuntimeAccount = ReturnType<typeof getAiRuntimeCatalog>["accounts"][number];
+
+/** Removes the credential saved in Gloom (a sign-in or an API key), saying how it went on the row. */
+async function disconnectAccount(context: RowNoteContext, account: AiRuntimeAccount): Promise<void> {
+  // A host that can say it on the row keeps the dialog open to show it; an older one closes it for the toasts.
+  if (!context.setRowNote) context.close();
+  sayOnRow(context, { status: "Disconnecting…", tone: "warning" }, {
+    body: `Disconnecting ${account.providerLabel}…`,
+    type: "info",
+    duration: 5_000,
+  });
+  try {
+    const catalog = await disconnectAiRuntimeProvider(account.providerId);
+    const remainingAccount = catalog.accounts.find((candidate) => (
+      candidate.providerId === account.providerId
+    ));
+    // The row's own label and description now say it.
+    sayOnRow(context, null, {
+      body: remainingAccount?.connectionState === "connected"
+        ? `${account.providerLabel}'s credential saved in Gloom was removed. ${remainingAccount.connectionLabel}.`
+        : `${account.providerLabel} is disconnected from Gloom.`,
+      type: "success",
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : `${account.providerLabel} disconnection failed.`;
+    sayOnRow(context, { status: "Disconnect failed", text: reason, tone: "negative" }, {
+      body: reason,
+      type: "error",
+      persistent: true,
+    });
+  }
+}
+
+/** Signs in through the provider's browser or device flow, saying how it goes on the row. */
+async function signInAccount(context: RowNoteContext, account: AiRuntimeAccount): Promise<void> {
+  if (!context.setRowNote) context.close();
+  sayOnRow(context, {
+    status: "Connecting…",
+    text: `Finish signing in to ${account.providerLabel} in the browser page that opened.`,
+    tone: "warning",
+  }, {
+    body: `Opening ${account.providerLabel} sign-in in your browser…`,
+    type: "info",
+    duration: 5_000,
+  });
+  try {
+    await connectAiRuntimeProvider(account.providerId, undefined, (event) => {
+      if (event.type !== "device_code") return;
+      const code = `Enter code ${event.userCode} at ${event.verificationUri}. The sign-in page has been opened in your browser.`;
+      // The row's description carries the code, so it outlasts the dialog.
+      pendingSignIns.set(account.providerId, code);
+      sayOnRow(context, { status: "Waiting for sign-in", tone: "warning" }, {
+        title: `${account.providerLabel} device sign-in`,
+        body: code,
+        type: "info",
+        persistent: true,
+      });
+    });
+    pendingSignIns.delete(account.providerId);
+    // Connected: the row's own label and description now say it.
+    sayOnRow(context, null, {
+      body: `${account.providerLabel} is connected.`,
+      type: "success",
+    });
+  } catch (error) {
+    pendingSignIns.delete(account.providerId);
+    const reason = error instanceof Error ? error.message : `${account.providerLabel} sign-in failed.`;
+    sayOnRow(context, { status: "Sign-in failed", text: reason, tone: "negative" }, {
+      body: reason,
+      type: "error",
+      persistent: true,
+    });
+  }
+}
+
+/**
+ * Asks for the key in the host's masked field, then has the runtime check it
+ * with the provider and save it. The key is held only for that call: it is
+ * not kept here, put in settings, or written into any message.
+ */
+async function addApiKey(
+  context: SecretPromptContext,
+  account: AiRuntimeAccount,
+  keyLabel: string,
+  keyPage: string | undefined,
+): Promise<void> {
+  if (!context.promptSecret) {
+    // Run from somewhere without a masked field: no key is asked for in a plain one.
+    if (!context.setRowNote) context.close();
+    const text = `Add the ${account.providerLabel} key from AI pane settings, or set it in the environment.`;
+    sayOnRow(context, { status: "Unavailable", text, tone: "warning" }, { body: text, type: "info" });
+    return;
+  }
+  const apiKey = await context.promptSecret({
+    title: keyLabel,
+    description: keyPage ? `Make one at ${keyPage}.` : undefined,
+    placeholder: "Paste the key",
+  });
+  if (!apiKey) return;
+  sayOnRow(context, { status: "Checking…", text: `Checking the key with ${account.providerLabel}.`, tone: "warning" });
+  try {
+    await saveAiRuntimeApiKey(account.providerId, apiKey);
+    // Connected: the row's own label and description now say it.
+    sayOnRow(context, null, { body: `${account.providerLabel} is connected.`, type: "success" });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : `${account.providerLabel} did not accept this API key.`;
+    sayOnRow(context, { status: "Key not saved", text: reason, tone: "negative" }, {
+      body: reason,
+      type: "error",
+      persistent: true,
+    });
+  }
+}
+
+/**
+ * The account rows: a sign-in row for a provider with a browser or device
+ * flow, and, where this app can ask for a key in a masked field (`keysHere`),
+ * an API key row for one whose key Gloom can check. Without that, the rows
+ * are what they were before keys could be added here. A provider has
+ * one saved credential at a time, so while one is saved only the row that
+ * removes it is listed.
+ */
+function accountSettingRows(providerIds: ReadonlySet<string>, keysHere: boolean): AiAccountSettingRow[] {
+  const rows: AiAccountSettingRow[] = [];
+  for (const account of getAiRuntimeCatalog().accounts) {
+    if (!providerIds.has(account.providerId)) continue;
+    const keyMethod = keysHere
+      ? account.authMethods.find((method) => method.type === "api_key" && method.canLogin)
+      : undefined;
+    const saved = account.canDisconnect ? account.credentialType ?? "oauth" : null;
+
+    if ((account.canLogin || account.canDisconnect) && !(saved === "api_key" && keyMethod)) {
+      rows.push({
         providerId: account.providerId,
         providerLabel: account.providerLabel,
         description: pendingSignIns.get(account.providerId) ?? account.connectionLabel,
-        actionLabel: disconnectable ? "Disconnect" : "Connect",
-        async action(context: RowNoteContext) {
-          // A host that can say it on the row keeps the dialog open to show it; an older one closes it for the toasts.
-          if (!context.setRowNote) context.close();
-          if (disconnectable) {
-            sayOnRow(context, { status: "Disconnecting…", tone: "warning" }, {
-              body: `Disconnecting ${account.providerLabel}…`,
-              type: "info",
-              duration: 5_000,
-            });
-            try {
-              const catalog = await disconnectAiRuntimeProvider(account.providerId);
-              const remainingAccount = catalog.accounts.find((candidate) => (
-                candidate.providerId === account.providerId
-              ));
-              // The row's own label and description now say it.
-              sayOnRow(context, null, {
-                body: remainingAccount?.connectionState === "connected"
-                  ? `${account.providerLabel}'s Gloomberb account was removed. ${remainingAccount.connectionLabel} remains active.`
-                  : `${account.providerLabel} is disconnected from Gloomberb.`,
-                type: "success",
-              });
-            } catch (error) {
-              const reason = error instanceof Error ? error.message : `${account.providerLabel} disconnection failed.`;
-              sayOnRow(context, { status: "Disconnect failed", text: reason, tone: "negative" }, {
-                body: reason,
-                type: "error",
-                persistent: true,
-              });
-            }
-            return;
-          }
-          sayOnRow(context, {
-            status: "Connecting…",
-            text: `Finish signing in to ${account.providerLabel} in the browser page that opened.`,
-            tone: "warning",
-          }, {
-            body: `Opening ${account.providerLabel} sign-in in your browser…`,
-            type: "info",
-            duration: 5_000,
-          });
-          try {
-            await connectAiRuntimeProvider(account.providerId, undefined, (event) => {
-              if (event.type !== "device_code") return;
-              const code = `Enter code ${event.userCode} at ${event.verificationUri}. The sign-in page has been opened in your browser.`;
-              // The row's description carries the code, so it outlasts the dialog.
-              pendingSignIns.set(account.providerId, code);
-              sayOnRow(context, { status: "Waiting for sign-in", tone: "warning" }, {
-                title: `${account.providerLabel} device sign-in`,
-                body: code,
-                type: "info",
-                persistent: true,
-              });
-            });
-            pendingSignIns.delete(account.providerId);
-            // Connected: the row's own label and description now say it.
-            sayOnRow(context, null, {
-              body: `${account.providerLabel} is connected.`,
-              type: "success",
-            });
-          } catch (error) {
-            pendingSignIns.delete(account.providerId);
-            const reason = error instanceof Error ? error.message : `${account.providerLabel} sign-in failed.`;
-            sayOnRow(context, { status: "Sign-in failed", text: reason, tone: "negative" }, {
-              body: reason,
-              type: "error",
-              persistent: true,
-            });
-          }
-        },
-      };
-    });
+        actionLabel: account.canDisconnect ? "Disconnect" : "Connect",
+        action: (context: RowNoteContext) => (
+          account.canDisconnect ? disconnectAccount(context, account) : signInAccount(context, account)
+        ),
+      });
+    }
+
+    if (keyMethod && saved !== "oauth") {
+      const keyPage = keyMethod.keyPage;
+      rows.push({
+        providerId: account.providerId,
+        providerLabel: account.providerLabel,
+        kind: "api_key",
+        label: keyMethod.label,
+        description: saved === "api_key" || account.connectionState === "connected"
+          ? account.connectionLabel
+          : keyPage ? `Paste a key from ${keyPage}.` : "Paste the provider's key.",
+        actionLabel: saved === "api_key" ? "Remove" : "Add key",
+        action: (context: SecretPromptContext) => (
+          saved === "api_key"
+            ? disconnectAccount(context, account)
+            : addApiKey(context, account, keyMethod.label, keyPage)
+        ),
+      });
+    }
+  }
+  return rows;
 }
 
 /**
@@ -417,7 +513,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
             ?? null;
           return buildAiPaneSettingsDef({
             title: "AI Agent Settings",
-            providers: settingsProviders(workspaceProviders),
+            providers: settingsProviders(workspaceProviders, canPromptSecret(context)),
             models: settingsModels(workspaceProviderIds),
             defaultProviderId: workspaceDefaults.providerId,
             defaultModelId: workspaceDefaults.modelId,
@@ -429,7 +525,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
                 activeThread?.modelId,
               ),
             },
-            accountRows: accountSettingRows(workspaceProviderIds),
+            accountRows: accountSettingRows(workspaceProviderIds, canPromptSecret(context)),
             catalogFailure: catalogFailureRow(),
           });
         },
@@ -489,7 +585,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
           const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null;
           return withLiveStreamingSetting(buildAiPaneSettingsDef({
             title: "AI Screener Settings",
-            providers: settingsProviders(screenerProviders),
+            providers: settingsProviders(screenerProviders, canPromptSecret(context)),
             models: settingsModels(providerIds),
             defaultProviderId: defaults.providerId,
             defaultModelId: defaults.modelId,
@@ -501,7 +597,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
                 activeTab?.modelId,
               ),
             },
-            accountRows: accountSettingRows(providerIds),
+            accountRows: accountSettingRows(providerIds, canPromptSecret(context)),
             catalogFailure: catalogFailureRow(),
             additional: buildAiScreenerPaneSettingsDef(
               getAiScreenerPaneSettings(context.settings),
