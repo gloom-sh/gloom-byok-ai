@@ -5,6 +5,7 @@ import type {
   GloomPlugin,
   GloomPluginContext,
   PaneSettingActionContext,
+  PaneSettingsContext,
 } from "gloomberb/types/plugin";
 import { getPluginPaneStateValue } from "gloomberb/react";
 import {
@@ -89,7 +90,7 @@ function modelSettingOrFallback(
   return savedModelId?.trim() ?? "";
 }
 
-function settingsProviders(providers: readonly AiProvider[]) {
+function settingsProviders(providers: readonly AiProvider[], keysHere: boolean) {
   const accounts = new Map(
     getAiRuntimeCatalog().accounts.map((account) => [account.providerId, account] as const),
   );
@@ -103,7 +104,7 @@ function settingsProviders(providers: readonly AiProvider[]) {
         : provider.status === "check_failed" && provider.unavailableReason
           ? provider.unavailableReason
         : accounts.get(provider.id)?.canLogin
-          || accounts.get(provider.id)?.authMethods.some((method) => method.type === "api_key" && method.canLogin)
+          || (keysHere && accounts.get(provider.id)?.authMethods.some((method) => method.type === "api_key" && method.canLogin))
           ? `${provider.name} can be connected here.`
           : accounts.get(provider.id)?.authMethods.some((method) => method.type === "api_key")
             ? `${provider.name} needs an API key supplied through its standard environment variable.`
@@ -152,6 +153,15 @@ function sayOnRow(
 }
 
 /** Newer hosts ask for a secret in a masked field over the settings; declared here so older ones still load the plugin. */
+/**
+ * Whether this app's settings can ask for a key in a masked field: newer hosts
+ * say so on the settings context, older ones leave it unset. Without it the
+ * API key rows are not listed and keys come from the environment, as before.
+ */
+function canPromptSecret(context: PaneSettingsContext): boolean {
+  return (context as PaneSettingsContext & { canPromptSecret?: boolean }).canPromptSecret === true;
+}
+
 type SecretPromptContext = RowNoteContext & {
   promptSecret?(prompt: { title: string; description?: string; placeholder?: string }): Promise<string | null>;
 };
@@ -243,10 +253,10 @@ async function addApiKey(
   keyPage: string | undefined,
 ): Promise<void> {
   if (!context.promptSecret) {
-    // A host without a masked field: no key is asked for in a plain one.
+    // Run from somewhere without a masked field: no key is asked for in a plain one.
     if (!context.setRowNote) context.close();
-    const text = `Update Gloom to add the ${account.providerLabel} key here, or set it in the environment.`;
-    sayOnRow(context, { status: "Update Gloom", text, tone: "warning" }, { body: text, type: "info" });
+    const text = `Add the ${account.providerLabel} key from AI pane settings, or set it in the environment.`;
+    sayOnRow(context, { status: "Unavailable", text, tone: "warning" }, { body: text, type: "info" });
     return;
   }
   const apiKey = await context.promptSecret({
@@ -272,15 +282,19 @@ async function addApiKey(
 
 /**
  * The account rows: a sign-in row for a provider with a browser or device
- * flow, and an API key row for one whose key Gloom can check. A provider has
+ * flow, and, where this app can ask for a key in a masked field (`keysHere`),
+ * an API key row for one whose key Gloom can check. Without that, the rows
+ * are what they were before keys could be added here. A provider has
  * one saved credential at a time, so while one is saved only the row that
  * removes it is listed.
  */
-function accountSettingRows(providerIds: ReadonlySet<string>): AiAccountSettingRow[] {
+function accountSettingRows(providerIds: ReadonlySet<string>, keysHere: boolean): AiAccountSettingRow[] {
   const rows: AiAccountSettingRow[] = [];
   for (const account of getAiRuntimeCatalog().accounts) {
     if (!providerIds.has(account.providerId)) continue;
-    const keyMethod = account.authMethods.find((method) => method.type === "api_key" && method.canLogin);
+    const keyMethod = keysHere
+      ? account.authMethods.find((method) => method.type === "api_key" && method.canLogin)
+      : undefined;
     const saved = account.canDisconnect ? account.credentialType ?? "oauth" : null;
 
     if ((account.canLogin || account.canDisconnect) && !(saved === "api_key" && keyMethod)) {
@@ -499,7 +513,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
             ?? null;
           return buildAiPaneSettingsDef({
             title: "AI Agent Settings",
-            providers: settingsProviders(workspaceProviders),
+            providers: settingsProviders(workspaceProviders, canPromptSecret(context)),
             models: settingsModels(workspaceProviderIds),
             defaultProviderId: workspaceDefaults.providerId,
             defaultModelId: workspaceDefaults.modelId,
@@ -511,7 +525,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
                 activeThread?.modelId,
               ),
             },
-            accountRows: accountSettingRows(workspaceProviderIds),
+            accountRows: accountSettingRows(workspaceProviderIds, canPromptSecret(context)),
             catalogFailure: catalogFailureRow(),
           });
         },
@@ -571,7 +585,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
           const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0] ?? null;
           return withLiveStreamingSetting(buildAiPaneSettingsDef({
             title: "AI Screener Settings",
-            providers: settingsProviders(screenerProviders),
+            providers: settingsProviders(screenerProviders, canPromptSecret(context)),
             models: settingsModels(providerIds),
             defaultProviderId: defaults.providerId,
             defaultModelId: defaults.modelId,
@@ -583,7 +597,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
                 activeTab?.modelId,
               ),
             },
-            accountRows: accountSettingRows(providerIds),
+            accountRows: accountSettingRows(providerIds, canPromptSecret(context)),
             catalogFailure: catalogFailureRow(),
             additional: buildAiScreenerPaneSettingsDef(
               getAiScreenerPaneSettings(context.settings),

@@ -407,10 +407,25 @@ describe("AI plugin shared provider settings", () => {
       paneState: {},
       activeTicker: null,
       activeCollectionId: null,
+      // What hosts with the masked field say; older ones leave it unset.
+      canPromptSecret: true,
     };
-    const keyRow = () => (
-      typeof workspacePane?.settings === "function" ? workspacePane.settings(settingsContext) : null
-    )?.fields.find((entry) => entry.key === "apiKey:google");
+    const settingsFor = (context: object) => (
+      typeof workspacePane?.settings === "function" ? workspacePane.settings(context as typeof settingsContext) : null
+    );
+    const keyRow = () => settingsFor(settingsContext)?.fields.find((entry) => entry.key === "apiKey:google");
+
+    // An app without it: no API key rows, and keys come from the environment as before.
+    const { canPromptSecret: _, ...olderAppContext } = settingsContext;
+    const olderApp = settingsFor(olderAppContext);
+    expect(olderApp?.fields.filter((entry) => entry.key.startsWith("apiKey:"))).toEqual([]);
+    expect(olderApp?.fields.find((entry) => entry.key === "defaultProviderId")).toMatchObject({
+      options: expect.arrayContaining([expect.objectContaining({
+        value: "google",
+        description: "Google Gemini needs an API key supplied through its standard environment variable.",
+      })]),
+    });
+
     const field = keyRow();
     if (field?.type !== "action") throw new Error("Expected the Gemini API key action");
     expect(field).toMatchObject({
@@ -434,11 +449,11 @@ describe("AI plugin shared provider settings", () => {
       } as any);
     };
 
-    // A host without a masked field is never asked for the key in a plain one.
+    // Run from somewhere without the masked field, the key is never asked for in a plain one.
     await run(field);
     expect(said).toEqual([{
-      status: "Update Gloom",
-      text: "Update Gloom to add the Google Gemini key here, or set it in the environment.",
+      status: "Unavailable",
+      text: "Add the Google Gemini key from AI pane settings, or set it in the environment.",
       tone: "warning",
     }]);
     said.length = 0;
