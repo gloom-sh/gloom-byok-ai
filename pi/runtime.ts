@@ -196,8 +196,48 @@ function sanitizeErrorMessage(value: unknown): string {
   return raw
     .replace(/(bearer\s+)[^\s]+/gi, "$1[redacted]")
     .replace(/((?:access|refresh|auth|oauth)[_ -]?token|api[_ -]?key|authorization)(["']?\s*[:=]\s*["']?)[^\s"']+/gi, "$1$2[redacted]")
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[redacted]")
+    // Provider keys quoted back in an error: Google, OpenAI, Anthropic, OpenRouter, xAI, GitHub.
+    .replace(/\b(?:AIza[\w-]{20,}|sk-[\w-]{16,}|xai-[\w-]{20,}|gh[opsu]_\w{20,})/g, "[redacted]")
     .trim()
     .slice(0, 2_000);
+}
+
+/** `{"error":{"message":…}}` inside a provider's error text, as Gemini, OpenAI and Anthropic send it. */
+function providerErrorBody(raw: string): { message: string; code?: string } | null {
+  const start = raw.indexOf("{");
+  if (start < 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.slice(start));
+  } catch {
+    return null;
+  }
+  const error = (parsed as { error?: unknown } | null)?.error;
+  if (!error || typeof error !== "object") return null;
+  const { message, code, status, type } = error as Record<string, unknown>;
+  if (typeof message !== "string" || !message.trim()) return null;
+  const leadingStatus = /^\s*(\d{3})\b/.exec(raw)?.[1];
+  const parts = [typeof code === "number" ? String(code) : leadingStatus, typeof status === "string" ? status : typeof type === "string" ? type : undefined]
+    .filter((part): part is string => !!part);
+  return { message: message.trim(), code: parts.length ? parts.join(" ") : undefined };
+}
+
+/**
+ * Why a provider request failed, as one line for the run's message: the
+ * provider's own reason (out of a JSON error body when there is one) with its
+ * status, and anything that looks like a credential redacted.
+ */
+export function providerFailureMessage(value: unknown): string {
+  const raw = (value instanceof Error ? value.message : typeof value === "string" ? value : "").trim();
+  if (!raw) return "The AI provider ended the request without an answer.";
+  const body = providerErrorBody(raw);
+  return sanitizeErrorMessage(body ? `${body.message}${body.code ? ` (${body.code})` : ""}` : raw);
+}
+
+/** The final assistant message of a run that ended in an error, or that its provider aborted. */
+function failedReply(message: AssistantMessage | undefined): AssistantMessage | undefined {
+  return message && (message.stopReason === "error" || message.stopReason === "aborted") ? message : undefined;
 }
 
 function assistantText(message: AssistantMessage): string {
@@ -525,17 +565,19 @@ export class PiAiRuntime {
         }
 
         const message = terminalMessage ?? terminalError ?? await stream.result();
-        if (controller.signal.aborted || message.stopReason === "aborted") throw new PiRunCancelledError();
-        if (message.stopReason === "error") {
-          throw new PiRuntimeError("request_failed", sanitizeErrorMessage(message.errorMessage ?? "AI request failed."));
+        // Only cancel() (or the caller's signal) cancels. A provider that ends its
+        // own stream as aborted, or words a failure with "abort", failed.
+        if (controller.signal.aborted) throw new PiRunCancelledError();
+        if (failedReply(message)) {
+          throw new PiRuntimeError("request_failed", providerFailureMessage(message.errorMessage));
         }
         const finalText = assistantText(message);
         if (finalText !== cumulativeText) request.onChunk?.(finalText);
         return { text: finalText, message };
       } catch (error) {
-        if (controller.signal.aborted || isPiRunCancelled(error)) throw new PiRunCancelledError();
+        if (controller.signal.aborted) throw new PiRunCancelledError();
         if (error instanceof PiRuntimeError) throw error;
-        throw new PiRuntimeError("request_failed", sanitizeErrorMessage(error), { cause: error });
+        throw new PiRuntimeError("request_failed", providerFailureMessage(error), { cause: error });
       } finally {
         request.signal?.removeEventListener("abort", abortFromCaller);
       }
@@ -599,11 +641,14 @@ export class PiAiRuntime {
         });
 
         await agent.prompt(request.prompt);
-        if (cancelled || agent.state.errorMessage?.toLowerCase().includes("abort")) throw new PiRunCancelledError();
-        if (agent.state.errorMessage) {
-          throw new PiRuntimeError("request_failed", sanitizeErrorMessage(agent.state.errorMessage));
-        }
+        // Only cancel() cancels. An agent error is the provider's (or the
+        // stream's) failure, whatever its words, and the run says why.
+        if (cancelled) throw new PiRunCancelledError();
         const finalAssistant = resultMessages.findLast(isAssistantMessage);
+        const failed = failedReply(finalAssistant);
+        if (agent.state.errorMessage || failed) {
+          throw new PiRuntimeError("request_failed", providerFailureMessage(agent.state.errorMessage ?? failed?.errorMessage));
+        }
         const finalText = finalAssistant ? assistantText(finalAssistant) : cumulativeText;
         if (finalText && finalText !== cumulativeText) request.onChunk?.(finalText);
         const userMessage: AgentMessage = {
@@ -619,9 +664,9 @@ export class PiAiRuntime {
           ],
         };
       } catch (error) {
-        if (cancelled || isPiRunCancelled(error)) throw new PiRunCancelledError();
+        if (cancelled) throw new PiRunCancelledError();
         if (error instanceof PiRuntimeError) throw error;
-        throw new PiRuntimeError("request_failed", sanitizeErrorMessage(error), { cause: error });
+        throw new PiRuntimeError("request_failed", providerFailureMessage(error), { cause: error });
       }
     })();
 
