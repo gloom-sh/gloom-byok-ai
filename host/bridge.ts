@@ -16,7 +16,15 @@ import {
   type AiRuntimeCatalog,
 } from "../runner";
 
-const AI_STARTUP_READINESS_TIMEOUT_MS = 5_000;
+/**
+ * The view's first catalog request is also what makes the Bun process import
+ * the Pi runtime, hundreds of modules read from the plugin folder: a cold
+ * start on a slow or scanned disk can spend seconds there before the catalog
+ * itself (which may refresh an expired sign-in over the network) begins. The
+ * terminal imports first and gives the catalog alone 5 seconds; this window
+ * holds both. A load past it still lands, and a failed one is retried.
+ */
+const AI_STARTUP_READINESS_TIMEOUT_MS = 15_000;
 
 function requireStreamClient() {
   const client = getCapabilityStreamClient();
@@ -175,17 +183,12 @@ export function createBridgeAiRunHost(): AiRunHost {
 export function setupBridgeAiRunHost(ctx: GloomPluginContext): void {
   setAiRunHostLoader(() => installAiRunHost(createBridgeAiRunHost(), {
     catalogTimeoutMs: AI_STARTUP_READINESS_TIMEOUT_MS,
-    timeoutMessage: "In-app AI provider discovery timed out during desktop startup",
+    timeoutMessage: "In-app AI provider discovery timed out on the desktop",
     onCatalogError(error) {
-      ctx.log.warn("In-app AI provider discovery could not finish during desktop startup", {
+      ctx.log.warn("In-app AI provider discovery could not finish on the desktop", {
         error: error instanceof Error ? error.message : String(error),
       });
     },
-  }).catch((error) => {
-    ctx.log.warn("In-app AI providers could not be initialized", {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
   }));
   void ensureAiRunHost();
 }

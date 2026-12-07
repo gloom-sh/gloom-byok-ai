@@ -34,11 +34,21 @@ let piHost: Promise<AiRunHost> | null = null;
  * in front of the app's first frame.
  */
 export function loadPiAiHost(dataDir: string): Promise<AiRunHost> {
-  piHost ??= import("../pi/host").then(({ createPiAiHost }) => createPiAiHost({
-    appKind: remoteAppKind(),
-    dataDir,
-  }));
-  return piHost;
+  if (piHost) return piHost;
+  const load: Promise<AiRunHost> = import("../pi/host")
+    .then(({ createPiAiHost }) => createPiAiHost({
+      appKind: remoteAppKind(),
+      dataDir,
+    }))
+    .catch((error) => {
+      // A failed import is not kept: one that failed at startup (a dependency
+      // folder still being written, a file held open by a scanner) would
+      // otherwise fail every later request until the app restarts.
+      if (piHost === load) piHost = null;
+      throw error;
+    });
+  piHost = load;
+  return load;
 }
 
 /**
@@ -52,22 +62,26 @@ export function setupNativeAiRunHost(ctx: GloomPluginContext): void {
 
   const dataDir = ctx.getConfig().dataDir;
   setAiRunHostLoader(async () => {
+    let host: AiRunHost;
     try {
-      return await installAiRunHost(await loadPiAiHost(dataDir), {
-        catalogTimeoutMs: AI_STARTUP_READINESS_TIMEOUT_MS,
-        timeoutMessage: "In-app AI provider discovery timed out during startup",
-        onCatalogError(error) {
-          ctx.log.warn("In-app AI provider discovery could not finish during startup", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        },
-      });
+      host = await loadPiAiHost(dataDir);
     } catch (error) {
       ctx.log.warn("In-app AI providers could not be initialized", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return null;
+      // The runner shows the reason on the provider rows and loads it again.
+      throw error;
     }
+    // The import is done here, so the deadline covers only the catalog itself.
+    return installAiRunHost(host, {
+      catalogTimeoutMs: AI_STARTUP_READINESS_TIMEOUT_MS,
+      timeoutMessage: "In-app AI provider discovery timed out",
+      onCatalogError(error) {
+        ctx.log.warn("In-app AI provider discovery could not finish", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
   });
 
   // Nothing on screen has to ask first: provider discovery talks to the
