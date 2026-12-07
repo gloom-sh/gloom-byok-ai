@@ -33,17 +33,40 @@ const RemoteRequestSchema = Type.Object({
   request: Type.Record(Type.String(), Type.Unknown()),
 });
 
+/**
+ * Gemini's function declarations take a subset of OpenAPI's schema: an object
+ * parameter needs named properties, and `patternProperties` (what the Record
+ * above compiles to) is not part of it, so Gemini refuses the open-ended
+ * `request` object. Gemini gets the request as JSON text instead; the other
+ * providers take the object, and keep it.
+ */
+const RemoteRequestJsonSchema = Type.Object({
+  request: Type.String({
+    description: 'One RemoteControlRequest as a JSON object, for example {"type":"help"}.',
+  }),
+});
+
+function remoteRequestAsJson(providerId: AiProviderId): boolean {
+  return providerId === "google";
+}
+
+const SCREENER_MARKET_DATA_OPERATIONS = [
+  "search",
+  "quote",
+  "financials",
+  "secFilings",
+  "holders",
+  "analystResearch",
+  "corporateActions",
+  "earningsCalendar",
+] as const;
+
 const ScreenerMarketDataQuerySchema = Type.Object({
-  operation: Type.Union([
-    Type.Literal("search"),
-    Type.Literal("quote"),
-    Type.Literal("financials"),
-    Type.Literal("secFilings"),
-    Type.Literal("holders"),
-    Type.Literal("analystResearch"),
-    Type.Literal("corporateActions"),
-    Type.Literal("earningsCalendar"),
-  ]),
+  // A string enum rather than a union of literals: that compiles to anyOf/const,
+  // and `const` is not in the schema subset Gemini's function declarations take.
+  operation: Type.Unsafe<(typeof SCREENER_MARKET_DATA_OPERATIONS)[number]>(
+    Type.String({ enum: [...SCREENER_MARKET_DATA_OPERATIONS] }),
+  ),
   query: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
   symbol: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
   exchange: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
@@ -232,25 +255,43 @@ function safeRemoteResponse(value: unknown): string {
   }) ?? "null";
 }
 
+/** The request a remote tool call carries: an object, or JSON text holding one. */
+function remoteRequestFrom(value: unknown): RemoteControlRequest {
+  if (typeof value !== "string") return value as RemoteControlRequest;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    parsed = undefined;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error('`request` must be a JSON object, for example {"type":"help"}.');
+  }
+  return parsed as RemoteControlRequest;
+}
+
 function createRemoteTool(options: {
   appKind: RemoteAppKind;
   dataDir: string;
   sendRequest: RemoteRequestSender;
-}): AgentTool<typeof RemoteRequestSchema, unknown> {
+  requestAsJson: boolean;
+}): AgentTool<typeof RemoteRequestSchema | typeof RemoteRequestJsonSchema, unknown> {
   return {
     name: "gloomberb_remote",
     label: "Gloomberb remote control",
     description: [
       "Read and control the running Gloomberb app through its complete remote-control protocol.",
-      "Pass one RemoteControlRequest in `request`: help, schema, get, call, patch, or batch.",
+      options.requestAsJson
+        ? "Pass one RemoteControlRequest as JSON text in `request`: help, schema, get, call, patch, or batch."
+        : "Pass one RemoteControlRequest in `request`: help, schema, get, call, patch, or batch.",
       "Use `schema` or `help` whenever you need to discover resources and operations.",
       "Requests execute immediately without a separate approval step.",
     ].join(" "),
-    parameters: RemoteRequestSchema,
+    parameters: options.requestAsJson ? RemoteRequestJsonSchema : RemoteRequestSchema,
     executionMode: "sequential",
     async execute(_toolCallId, params, signal) {
       if (signal?.aborted) throw new AiRunCancelledError();
-      const response = await options.sendRequest(params.request as RemoteControlRequest, {
+      const response = await options.sendRequest(remoteRequestFrom(params.request), {
         dataDir: options.dataDir,
         appKind: options.appKind,
       });
@@ -563,6 +604,7 @@ export function createPiAiHost(options: CreatePiAiHostOptions): AiRunHost {
               appKind: options.appKind,
               dataDir: options.dataDir,
               sendRequest: sendRemoteRequest,
+              requestAsJson: remoteRequestAsJson(runOptions.providerId),
             })],
             onChunk: runOptions.onChunk,
           });
