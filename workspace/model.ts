@@ -211,18 +211,6 @@ export function appendLocalAgentMessages(
   });
 }
 
-export function removeLocalAgentMessages(
-  state: LocalAgentWorkspaceState,
-  threadId: string,
-  messageIds: readonly string[],
-): LocalAgentWorkspaceState {
-  const removed = new Set(messageIds);
-  return updateLocalAgentThread(state, threadId, (thread) => ({
-    ...thread,
-    messages: thread.messages.filter((message) => !removed.has(message.id)),
-  }));
-}
-
 export function buildLocalAgentHistory(
   thread: LocalAgentThread,
 ): LocalAgentHistoryMessage[] {
