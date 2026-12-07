@@ -72,6 +72,100 @@ function apiKeyHostFixture(
   return { account, credentials, host, requests };
 }
 
+/**
+ * The fields of the Schema object in Gemini's API reference ("only a subset of
+ * the OpenAPI schema is supported"), plus additionalProperties, which its own
+ * parametersJsonSchema example uses. Gemini also needs every object to name
+ * its properties ("should be non-empty for OBJECT type").
+ */
+const GEMINI_SCHEMA_FIELDS = new Set([
+  "type", "format", "title", "description", "nullable", "enum", "items", "minItems", "maxItems",
+  "properties", "required", "minProperties", "maxProperties", "minLength", "maxLength", "pattern",
+  "example", "anyOf", "propertyOrdering", "default", "minimum", "maximum", "additionalProperties",
+]);
+
+function geminiSchemaProblems(schema: unknown, path: string): string[] {
+  if (!schema || typeof schema !== "object") return [];
+  const node = schema as Record<string, unknown>;
+  const problems = Object.keys(node)
+    .filter((field) => !GEMINI_SCHEMA_FIELDS.has(field))
+    .map((field) => `${path}: Unknown name "${field}"`);
+  const properties = (node.properties ?? {}) as Record<string, unknown>;
+  if (node.type === "object" && Object.keys(properties).length === 0) {
+    problems.push(`${path}.properties: should be non-empty for OBJECT type`);
+  }
+  for (const [name, child] of Object.entries(properties)) {
+    problems.push(...geminiSchemaProblems(child, `${path}.properties[${name}]`));
+  }
+  problems.push(...geminiSchemaProblems(node.items, `${path}.items`));
+  for (const [index, child] of ((node.anyOf ?? []) as unknown[]).entries()) {
+    problems.push(...geminiSchemaProblems(child, `${path}.any_of[${index}]`));
+  }
+  return problems;
+}
+
+/**
+ * A stand-in for Gemini's streamGenerateContent behind Pi's real Google provider
+ * and Google's SDK: it refuses tools outside Gemini's schema rules with a 400
+ * INVALID_ARGUMENT, as Gemini does; otherwise it calls one tool, then answers.
+ */
+function geminiStub(firstCall: (toolNames: string[]) => { name: string; args: Record<string, unknown> }) {
+  const requests: Array<{ url: string; body: Record<string, any> }> = [];
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (!url.includes("generativelanguage.googleapis.com")) throw new Error(`Unexpected request: ${url}`);
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    requests.push({ url, body });
+    const declarations: Array<{ name: string; parametersJsonSchema?: unknown }> = body.tools?.[0]?.functionDeclarations ?? [];
+    const problems = declarations.flatMap((declaration, index) => geminiSchemaProblems(
+      declaration.parametersJsonSchema,
+      `GenerateContentRequest.tools[0].function_declarations[${index}].parameters_json_schema`,
+    ));
+    if (problems.length > 0) {
+      return Response.json({
+        error: { code: 400, message: problems.map((problem) => `* ${problem}`).join("\n"), status: "INVALID_ARGUMENT" },
+      }, { status: 400 });
+    }
+    const answered = body.contents?.at(-1)?.parts?.some((part: Record<string, unknown>) => part.functionResponse);
+    const part = answered
+      ? { text: "Volatility is how much a price swings around its average." }
+      : { functionCall: firstCall(declarations.map((declaration) => declaration.name)), thoughtSignature: "c2lnbmF0dXJl" };
+    const chunk = {
+      candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP", index: 0 }],
+      usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 8, totalTokenCount: 20 },
+    };
+    return new Response(`data: ${JSON.stringify(chunk)}\r\n\r\n`, {
+      headers: { "content-type": "text/event-stream" },
+    });
+  }) as typeof globalThis.fetch;
+  return { fetch, requests };
+}
+
+/** A host whose runtime has Pi's real Google provider, connected with a fake key from the environment. */
+function geminiHostFixture(sendRemoteRequest: (request: RemoteControlRequest) => Promise<RemoteControlResponse>) {
+  const models = createGloomberbPiModels({
+    credentials: new InMemoryCredentialStore(),
+    authContext: { env: async (name) => (name === "GEMINI_API_KEY" ? "fake-gemini-key" : undefined), fileExists: async () => false },
+    providerFactories: [googleProvider],
+  });
+  return createPiAiHost({
+    appKind: "tui",
+    dataDir: "/tmp/gloomberb-pi-host-gemini-test",
+    runtime: new PiAiRuntime({ models }),
+    sendRemoteRequest,
+  });
+}
+
+async function withFetch<T>(fetch: typeof globalThis.fetch, run: () => Promise<T>): Promise<T> {
+  const original = globalThis.fetch;
+  globalThis.fetch = fetch;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
 function candidates(count: number) {
   return Array.from({ length: count }, (_, index) => ({
     symbol: `T${index}`,
@@ -628,13 +722,13 @@ describe("Pi AI host conversation history", () => {
       data: { paneId: "pane-1" },
     }));
     fixture.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("gloomberb_remote", {
-        request: {
-          type: "call",
-          operation: "pane.open",
-          input: { paneType: "watchlist" },
-        },
-      }), { stopReason: "toolUse" }),
+      // Providers other than Gemini keep taking the request as an object.
+      (context) => {
+        expect(context.tools?.[0]?.parameters).toMatchObject({ properties: { request: { type: "object" } } });
+        return fauxAssistantMessage(fauxToolCall("gloomberb_remote", {
+          request: { type: "call", operation: "pane.open", input: { paneType: "watchlist" } },
+        }), { stopReason: "toolUse" });
+      },
       fauxAssistantMessage("Opened the pane."),
     ]);
     let agentMessages: AiAgentHistoryMessage[] = [];
@@ -692,5 +786,56 @@ describe("Pi AI host conversation history", () => {
     }).done;
 
     expect(output).toBe("Closed the same pane.");
+  });
+});
+
+describe("Pi AI host with Google Gemini", () => {
+  test("an AGENT run sends tools within Gemini's schema rules, takes the request as JSON text, and answers", async () => {
+    const sent: RemoteControlRequest[] = [];
+    const host = geminiHostFixture(async (request) => {
+      sent.push(request);
+      return { ok: true, data: { name: "Gloomberb" } };
+    });
+    const stub = geminiStub(() => ({ name: "gloomberb_remote", args: { request: '{"type":"get","resource":"app"}' } }));
+    let agentMessages: AiAgentHistoryMessage[] = [];
+
+    const output = await withFetch(stub.fetch, () => host.run({
+      providerId: "google",
+      prompt: "What is volatility",
+      outputMode: "structured",
+      onAgentMessages: (messages) => {
+        agentMessages = messages;
+      },
+    }).done);
+
+    expect(output).toBe("Volatility is how much a price swings around its average.");
+    expect(stub.requests.map((request) => new URL(request.url).pathname)).toEqual([
+      "/v1beta/models/gemini-3.6-flash:streamGenerateContent",
+      "/v1beta/models/gemini-3.6-flash:streamGenerateContent",
+    ]);
+    expect(stub.requests[0]!.body.tools[0].functionDeclarations[0]).toMatchObject({
+      name: "gloomberb_remote",
+      parametersJsonSchema: { properties: { request: { type: "string" } } },
+    });
+    expect(sent).toEqual([{ type: "get", resource: "app" }]);
+    expect(agentMessages.map((message) => message.role)).toEqual(["user", "assistant", "toolResult", "assistant"]);
+  });
+
+  test("the AI Screener's tools are within Gemini's schema rules too", async () => {
+    const stub = geminiStub((toolNames) => {
+      expect(toolNames).toEqual(["gloomberb_market_data", "submit_screener_results"]);
+      return {
+        name: "submit_screener_results",
+        args: { title: "Chips", tickers: [{ symbol: "NVDA", exchange: "NASDAQ", reason: "A chip maker." }] },
+      };
+    });
+
+    const output = await withFetch(stub.fetch, () => geminiHostFixture(async () => ({ ok: true, data: {} })).run({
+      providerId: "google",
+      prompt: "Find a chip maker",
+      outputMode: "screener",
+    }).done);
+
+    expect(JSON.parse(output)).toMatchObject({ title: "Chips", tickers: [{ symbol: "NVDA", exchange: "NASDAQ" }] });
   });
 });

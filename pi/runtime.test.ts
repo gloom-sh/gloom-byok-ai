@@ -202,6 +202,43 @@ describe("PiAiRuntime", () => {
     await expect(run.done).rejects.toBeInstanceOf(PiRunCancelledError);
   });
 
+  test("a failed run is a failure with the provider's reason, even when the reason mentions an abort; only cancel() cancels", async () => {
+    // A provider can word a failure with "abort" (a dropped stream, a 409
+    // ABORTED); that is not the person cancelling, and it must say why it failed.
+    const body = JSON.stringify({ error: { code: 409, message: "The operation was aborted.", status: "ABORTED" } });
+    const agentFailure = createFauxRuntime();
+    agentFailure.faux.setResponses([
+      fauxAssistantMessage([], { stopReason: "error", errorMessage: body }),
+    ]);
+    const agentRun = agentFailure.runtime.runAgent({ providerId: "anthropic", prompt: "What is volatility" }).done;
+    await expect(agentRun).rejects.not.toBeInstanceOf(PiRunCancelledError);
+    await expect(agentRun).rejects.toMatchObject({
+      code: "request_failed",
+      message: "The operation was aborted. (409 ABORTED)",
+    });
+
+    // A provider that reports its own stream as aborted, with no cancel from here, failed too.
+    const textFailure = createFauxRuntime();
+    textFailure.faux.setResponses([fauxAssistantMessage([], { stopReason: "aborted" })]);
+    const textRun = textFailure.runtime.runText({ providerId: "anthropic", prompt: "What is volatility" }).done;
+    await expect(textRun).rejects.not.toBeInstanceOf(PiRunCancelledError);
+    await expect(textRun).rejects.toMatchObject({ code: "request_failed" });
+
+    // Cancelled while the reply streams (the faux provider checks its signal between chunks).
+    const slow = createFauxRuntime({ tokensPerSecond: 200 });
+    slow.faux.setResponses([fauxAssistantMessage("volatility ".repeat(400))]);
+    let streaming = () => {};
+    const started = new Promise<void>((resolve) => { streaming = resolve; });
+    const cancelled = slow.runtime.runAgent({
+      providerId: "anthropic",
+      prompt: "What is volatility",
+      onChunk: (text) => { if (text) streaming(); },
+    });
+    await started;
+    cancelled.cancel();
+    await expect(cancelled.done).rejects.toBeInstanceOf(PiRunCancelledError);
+  });
+
   test("runs typed tools through pi-agent-core and returns the final agent response", async () => {
     const { faux, runtime } = createFauxRuntime();
     faux.setResponses([

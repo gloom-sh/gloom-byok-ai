@@ -57,7 +57,6 @@ import {
   buildLocalAgentTranscript,
   createLocalAgentThread,
   normalizeLocalAgentWorkspace,
-  removeLocalAgentMessages,
   type LocalAgentAttachmentPayload,
   type LocalAgentWorkspaceState,
 } from "./model";
@@ -527,45 +526,24 @@ export function LocalAgentWorkspacePane({ paneId, focused, width, height }: Pane
         [...transcriptPrefix, ...transcriptDelta],
       ));
     } catch (error) {
-      if (isAiRunCancelled(error)) {
-        updateWorkspace((current) => appendLocalAgentTranscript(
-          appendLocalAgentMessages(current, activeThread.id, [{
-            id: assistantMessageId,
-            role: "assistant",
-            content: streamedOutput || "Cancelled before a response was received.",
-            createdAt: Date.now(),
-            status: "cancelled",
-          }]),
-          activeThread.id,
-          [...transcriptPrefix, { role: "user", content: prompt }],
-        ));
-      } else if (!streamedOutput) {
-        updateWorkspace((current) => removeLocalAgentMessages(
-          current,
-          activeThread.id,
-          [userMessageId],
-        ));
-        if (mountedRef.current) {
-          setInputValue(text);
-          inputRef.current?.editBuffer.setText?.(text);
-          setAttachments(attachments);
-          setStatusMessage(error instanceof Error ? error.message : `${provider.name} failed to start.`);
-        }
-      } else {
-        const message = error instanceof Error ? error.message : `${provider.name} failed.`;
-        updateWorkspace((current) => appendLocalAgentTranscript(
-          appendLocalAgentMessages(current, activeThread.id, [{
-            id: assistantMessageId,
-            role: "assistant",
-            content: `${streamedOutput}\n\nError: ${message}`,
-            createdAt: Date.now(),
-            status: "error",
-          }]),
-          activeThread.id,
-          [...transcriptPrefix, { role: "user", content: prompt }],
-        ));
-        if (mountedRef.current) setStatusMessage(message);
-      }
+      // The reply says what became of the run: cancelled only when it was (the
+      // c key, or the pane closing), and otherwise why it failed, in the
+      // provider's words, under whatever had already streamed.
+      const cancelled = isAiRunCancelled(error);
+      const reason = error instanceof Error && error.message ? error.message : `${provider.name} did not answer.`;
+      updateWorkspace((current) => appendLocalAgentTranscript(
+        appendLocalAgentMessages(current, activeThread.id, [{
+          id: assistantMessageId,
+          role: "assistant",
+          content: cancelled
+            ? streamedOutput || "Cancelled before a response was received."
+            : streamedOutput ? `${streamedOutput}\n\nError: ${reason}` : reason,
+          createdAt: Date.now(),
+          status: cancelled ? "cancelled" : "error",
+        }]),
+        activeThread.id,
+        [...transcriptPrefix, { role: "user", content: prompt }],
+      ));
     } finally {
       runRef.current = null;
       busyRef.current = false;
@@ -853,7 +831,11 @@ export function LocalAgentWorkspacePane({ paneId, focused, width, height }: Pane
                 {message.role === "user"
                   ? "You"
                   : providerLabel(activeProviderId)}
-                {message.id === runningMessageId ? " · streaming" : message.status === "cancelled" ? " · cancelled" : ""}
+                {message.id === runningMessageId
+                  ? " · streaming"
+                  : message.status === "cancelled"
+                    ? " · cancelled"
+                    : message.status === "error" ? " · error" : ""}
               </Text>
               {message.attachments?.map((attachment) => (
                 <Text key={attachment.id} fg={colors.warning}>Attached: {attachment.label}</Text>
