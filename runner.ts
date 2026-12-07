@@ -1,5 +1,6 @@
 import {
   aiProviderFromRuntime,
+  getAiProviderDefinitions,
   isAiProviderId,
   migrateLegacyAiProviderId,
   setDetectedProviders,
@@ -8,7 +9,6 @@ import {
   type AiProviderStatus,
 } from "./providers";
 import type { AiAgentHistoryMessage } from "./agent-history";
-import { withDeadline } from "gloomberb/utils";
 
 export class AiRunCancelledError extends Error {
   constructor() {
@@ -157,20 +157,212 @@ function cloneCatalog(catalog: AiRuntimeCatalog): AiRuntimeCatalog {
   };
 }
 
-function publishCatalog(catalog: AiRuntimeCatalog): void {
+/**
+ * How far loading the catalog got. It stays `failed`, with the reason the
+ * provider rows give, through the retries after a failure until one answers.
+ */
+export type AiRuntimeCatalogLoad =
+  | { state: "idle" }
+  | { state: "loading" }
+  | { state: "ready" }
+  | { state: "failed"; reason: string; retrying: boolean };
+
+export interface AiRuntimeCatalogLoadOptions {
+  /** How long one load may take before the rows say it failed. A later answer still lands. */
+  catalogTimeoutMs: number;
+  /** What the log says when a load runs out of time. */
+  timeoutMessage: string;
+  /** Each failed load, for the log. */
+  onCatalogError?: (error: unknown) => void;
+  /** The wait before each retry after a failure; the last one repeats. */
+  retryDelaysMs?: readonly number[];
+}
+
+const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000, 30_000, 60_000];
+const EMPTY_CATALOG: AiRuntimeCatalog = { providers: [], accounts: [], models: [] };
+
+let catalogLoad: AiRuntimeCatalogLoad = { state: "idle" };
+/** Bumped by every catalog a host answered with, never by the stand-in a failed load shows. */
+let answeredRevision = 0;
+let catalogSource: { host: AiRunHost; options: AiRuntimeCatalogLoadOptions } | null = null;
+let catalogAttempt: Promise<void> | null = null;
+let failedAttempts = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+/** What runs again after a failure: the catalog load, or loading the host itself. */
+let pendingRetry: (() => Promise<unknown>) | null = null;
+
+function publishCatalog(catalog: AiRuntimeCatalog, answered = true): void {
+  if (answered) answeredRevision += 1;
   runtimeCatalog = cloneCatalog(catalog);
   setDetectedProviders(runtimeCatalog.providers.map(aiProviderFromRuntime));
   for (const listener of [...catalogListeners]) listener();
 }
 
+function clearRetryTimer(): void {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+/** A catalog a host answered with: the newest word on every provider, so no retry is pending any more. */
+function acceptCatalog(catalog: AiRuntimeCatalog): void {
+  clearRetryTimer();
+  pendingRetry = null;
+  failedAttempts = 0;
+  catalogLoad = { state: "ready" };
+  publishCatalog(catalog);
+}
+
+function failureMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.split("\n")[0]!.trim().replace(/[.\s]+$/, "").slice(0, 300) || "unknown error";
+}
+
+/**
+ * Every provider, each saying the catalog did not load and why, in place of
+ * an empty list that reads as "no providers at all".
+ */
+function failedCatalog(reason: string): AiRuntimeCatalog {
+  const unavailableReason = `${reason} Retrying.`;
+  return {
+    providers: getAiProviderDefinitions().map((definition) => ({
+      providerId: definition.id,
+      label: definition.name,
+      status: "check_failed",
+      unavailableReason,
+      outputModes: [...definition.outputModes],
+      ...(definition.preferredModelIds[0] ? { defaultModelId: definition.preferredModelIds[0] } : {}),
+    })),
+    accounts: [],
+    models: [],
+  };
+}
+
+/** Shows the failure on the provider rows and runs `retry` after the next backoff step. */
+function failCatalogLoad(
+  reason: string,
+  retry: () => Promise<unknown>,
+  delaysMs: readonly number[] = DEFAULT_RETRY_DELAYS_MS,
+): void {
+  failedAttempts += 1;
+  catalogLoad = { state: "failed", reason, retrying: false };
+  publishCatalog(failedCatalog(reason), false);
+  clearRetryTimer();
+  pendingRetry = retry;
+  const delayMs = delaysMs[Math.min(failedAttempts, delaysMs.length) - 1] ?? DEFAULT_RETRY_DELAYS_MS.at(-1)!;
+  const timer = setTimeout(() => {
+    retryTimer = null;
+    void retryAiRuntimeCatalog();
+  }, delayMs);
+  (timer as { unref?: () => void }).unref?.();
+  retryTimer = timer;
+}
+
+function reportCatalogError(options: AiRuntimeCatalogLoadOptions, error: unknown): void {
+  try {
+    options.onCatalogError?.(error);
+  } catch {
+    // Logging must not turn optional provider discovery into a startup failure.
+  }
+}
+
+/**
+ * One load of the catalog, settled at its answer or its deadline, whichever
+ * comes first. An answer after the deadline still replaces the failure: the
+ * slow load was only slow. It is dropped only when a newer answer (a later
+ * load, a sign-in) has landed meanwhile.
+ */
+function loadCatalog(source: { host: AiRunHost; options: AiRuntimeCatalogLoadOptions }): Promise<void> {
+  if (catalogAttempt) return catalogAttempt;
+  clearRetryTimer();
+  pendingRetry = null;
+  const { host, options } = source;
+  const startedAt = answeredRevision;
+  const retry = () => (catalogSource === source ? loadCatalog(source) : Promise.resolve());
+  catalogLoad = catalogLoad.state === "failed"
+    ? { ...catalogLoad, retrying: true }
+    : { state: "loading" };
+
+  const attempt = new Promise<void>((resolve) => {
+    let settled = false;
+    const fail = (error: unknown, reason: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      reportCatalogError(options, error);
+      if (catalogSource === source && answeredRevision === startedAt) {
+        failCatalogLoad(reason, retry, options.retryDelaysMs);
+      }
+      resolve();
+    };
+    const deadline = setTimeout(() => {
+      fail(new Error(options.timeoutMessage), "Loading AI providers timed out.");
+    }, options.catalogTimeoutMs);
+    Promise.resolve()
+      .then(() => host.getCatalog?.() ?? EMPTY_CATALOG)
+      .then((catalog) => {
+        clearTimeout(deadline);
+        settled = true;
+        if (catalogSource === source && answeredRevision === startedAt) acceptCatalog(catalog);
+        resolve();
+      }, (error) => {
+        fail(error, `Loading AI providers failed: ${failureMessage(error)}.`);
+      });
+  });
+  const tracked: Promise<void> = attempt.finally(() => {
+    if (catalogAttempt === tracked) catalogAttempt = null;
+  });
+  catalogAttempt = tracked;
+  return tracked;
+}
+
+/** Where loading the catalog stands. */
+export function getAiRuntimeCatalogLoad(): AiRuntimeCatalogLoad {
+  return { ...catalogLoad };
+}
+
+/** Runs the pending retry now rather than at its backoff step; nothing when no load has failed. */
+export function retryAiRuntimeCatalog(): Promise<unknown> {
+  if (catalogLoad.state !== "failed") return catalogAttempt ?? Promise.resolve();
+  const retry = pendingRetry;
+  if (!retry) return catalogAttempt ?? Promise.resolve();
+  pendingRetry = null;
+  clearRetryTimer();
+  return retry();
+}
+
 export function setAiRunHost(host: AiRunHost | null): void {
+  if (host === configuredHost) return;
   configuredHost = host;
+  // A new host starts its own load; nothing of the old one's retries carries over.
+  catalogSource = null;
+  catalogAttempt = null;
+  clearRetryTimer();
+  pendingRetry = null;
+  failedAttempts = 0;
+  catalogLoad = { state: "idle" };
 }
 
 type AiRunHostLoader = () => Promise<unknown>;
 
 let hostLoader: AiRunHostLoader | null = null;
 let hostLoad: Promise<unknown> | null = null;
+
+/**
+ * Loads the host once. A loader that fails (the runtime would not import) is
+ * forgotten, so the retry and the next pane or settings dialog load it again.
+ */
+function loadHost(loader: AiRunHostLoader): Promise<unknown> {
+  const load: Promise<unknown> = Promise.resolve().then(loader).catch((error) => {
+    if (hostLoad === load) hostLoad = null;
+    failCatalogLoad(`Loading AI providers failed: ${failureMessage(error)}.`, () => {
+      if (!hostLoader) return Promise.resolve();
+      hostLoad ??= loadHost(hostLoader);
+      return hostLoad;
+    });
+    return null;
+  });
+  return load;
+}
 
 /**
  * Registers how this process gets its host, without loading it yet.
@@ -185,41 +377,37 @@ export function setAiRunHostLoader(loader: AiRunHostLoader | null): void {
   hostLoad = null;
 }
 
-/** Loads the host at most once. Discovery publishes to the catalog when it lands. */
+/**
+ * Loads the host at most once; discovery publishes to the catalog when it
+ * lands. Called by whatever is about to need providers (an AI pane, AI
+ * settings), so after a failed load it also retries now instead of at the next
+ * backoff step.
+ */
 export function ensureAiRunHost(): Promise<unknown> {
+  if (catalogLoad.state === "failed") return retryAiRuntimeCatalog();
   if (!hostLoader) return Promise.resolve();
-  hostLoad ??= hostLoader();
+  hostLoad ??= loadHost(hostLoader);
   return hostLoad;
 }
 
+/**
+ * Installs `host` and loads its catalog, resolving once the first load has
+ * answered or run out of time. A load that fails or times out shows every
+ * provider with the reason and is retried with backoff until one answers.
+ */
 export async function installAiRunHost(
   host: AiRunHost,
-  options: {
-    catalogTimeoutMs: number;
-    timeoutMessage: string;
-    onCatalogError?: (error: unknown) => void;
-  },
+  options: AiRuntimeCatalogLoadOptions,
 ): Promise<AiRuntimeCatalog> {
   setAiRunHost(host);
-  const emptyCatalog: AiRuntimeCatalog = { providers: [], accounts: [], models: [] };
-  const catalog = await withDeadline(
-    Promise.resolve().then(() => host.getCatalog?.() ?? emptyCatalog),
-    options.catalogTimeoutMs,
-    options.timeoutMessage,
-  ).catch((error) => {
-    try {
-      options.onCatalogError?.(error);
-    } catch {
-      // Logging must not turn optional provider discovery into a startup failure.
-    }
-    return emptyCatalog;
-  });
-  setAiRuntimeCatalog(catalog);
+  const source = { host, options };
+  catalogSource = source;
+  await loadCatalog(source);
   return getAiRuntimeCatalog();
 }
 
 export function setAiRuntimeCatalog(catalog: AiRuntimeCatalog): void {
-  publishCatalog(catalog);
+  acceptCatalog(catalog);
 }
 
 /**
@@ -251,7 +439,7 @@ export async function connectAiRuntimeProvider(
     throw new Error("In-app AI account connections are unavailable in this renderer.");
   }
   const canonicalId = canonicalProviderId(providerId);
-  publishCatalog(await configuredHost.connect(canonicalId, authType, onAuthEvent));
+  acceptCatalog(await configuredHost.connect(canonicalId, authType, onAuthEvent));
   return getAiRuntimeCatalog();
 }
 
@@ -259,7 +447,7 @@ export async function disconnectAiRuntimeProvider(providerId: string): Promise<A
   if (!configuredHost?.disconnect) {
     throw new Error("In-app AI account disconnection is unavailable in this renderer.");
   }
-  publishCatalog(await configuredHost.disconnect(canonicalProviderId(providerId)));
+  acceptCatalog(await configuredHost.disconnect(canonicalProviderId(providerId)));
   return getAiRuntimeCatalog();
 }
 

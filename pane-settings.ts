@@ -49,6 +49,12 @@ export interface AiAccountSettingRow {
   action: (context: PaneSettingActionContext) => void | Promise<void>;
 }
 
+/** The row that says the provider catalog did not load, and why, with a way to try again. */
+export interface AiCatalogFailureSettingRow {
+  description: string;
+  action: (context: PaneSettingActionContext) => void | Promise<void>;
+}
+
 export interface AiManageAccountsSettingRow {
   description?: string;
   actionLabel?: string;
@@ -71,6 +77,8 @@ export interface BuildAiPaneSettingsOptions {
   paneOverride?: AiPaneOverrideSettings;
   accountRows?: AiAccountSettingRow[];
   manageAccounts?: AiManageAccountsSettingRow;
+  /** Set while the provider catalog failed to load: leads the settings, since every provider row depends on it. */
+  catalogFailure?: AiCatalogFailureSettingRow;
   additional?: PaneSettingsDef;
 }
 
@@ -228,6 +236,17 @@ export function buildAiPaneSettingsDef(options: BuildAiPaneSettingsOptions): Pan
   const paneModelKey = options.paneOverride?.modelKey ?? AI_PANE_MODEL_SETTING_KEY;
 
   const fields: PaneSettingField[] = [
+    ...(options.catalogFailure
+      ? [{
+          key: "aiProviders",
+          label: "AI providers",
+          description: options.catalogFailure.description,
+          type: "action" as const,
+          actionId: "ai:providers:retry",
+          actionLabel: "Retry",
+          action: options.catalogFailure.action,
+        }]
+      : []),
     {
       key: AI_DEFAULT_PROVIDER_SETTING_KEY,
       label: "Default provider",

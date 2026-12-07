@@ -30,7 +30,10 @@ import {
 import {
   connectAiRuntimeProvider,
   disconnectAiRuntimeProvider,
+  ensureAiRunHost,
   getAiRuntimeCatalog,
+  getAiRuntimeCatalogLoad,
+  retryAiRuntimeCatalog,
   subscribeAiRuntimeCatalog,
 } from "./runner";
 import {
@@ -96,6 +99,8 @@ function settingsProviders(providers: readonly AiProvider[]) {
       ? accounts.get(provider.id)?.connectionLabel
       : provider.status === "ready"
         ? `${provider.name} is ready.`
+        : provider.status === "check_failed" && provider.unavailableReason
+          ? provider.unavailableReason
         : accounts.get(provider.id)?.canLogin
           ? `${provider.name} can be connected here.`
           : accounts.get(provider.id)?.authMethods.some((method) => method.type === "api_key")
@@ -228,6 +233,35 @@ function accountSettingRows(providerIds: ReadonlySet<string>): AiAccountSettingR
         },
       };
     });
+}
+
+/**
+ * While the provider catalog has failed to load, a row that says so and why,
+ * leading the settings, with Retry. Building it is also a retry: opening AI
+ * settings is when someone is waiting on the providers.
+ */
+function catalogFailureRow() {
+  void ensureAiRunHost();
+  const load = getAiRuntimeCatalogLoad();
+  if (load.state !== "failed") return undefined;
+  return {
+    description: `${load.reason} Retrying.`,
+    async action(context: RowNoteContext) {
+      if (!context.setRowNote) context.close();
+      sayOnRow(context, { status: "Loading…", tone: "warning" });
+      await retryAiRuntimeCatalog();
+      const after = getAiRuntimeCatalogLoad();
+      if (after.state === "failed") {
+        sayOnRow(context, { status: "Failed", text: after.reason, tone: "negative" }, {
+          body: after.reason,
+          type: "error",
+        });
+        return;
+      }
+      // Loaded: the row leaves the settings, and the providers it held back are listed.
+      sayOnRow(context, null, { body: "AI providers loaded.", type: "success" });
+    },
+  };
 }
 
 function defaultsFromConfig(
@@ -396,6 +430,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
               ),
             },
             accountRows: accountSettingRows(workspaceProviderIds),
+            catalogFailure: catalogFailureRow(),
           });
         },
       });
@@ -467,6 +502,7 @@ export function createByokAiPlugin({ setupRunHost, cliCommands }: ByokAiPluginOp
               ),
             },
             accountRows: accountSettingRows(providerIds),
+            catalogFailure: catalogFailureRow(),
             additional: buildAiScreenerPaneSettingsDef(
               getAiScreenerPaneSettings(context.settings),
             ),

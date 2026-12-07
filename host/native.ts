@@ -34,11 +34,31 @@ let piHost: Promise<AiRunHost> | null = null;
  * in front of the app's first frame.
  */
 export function loadPiAiHost(dataDir: string): Promise<AiRunHost> {
-  piHost ??= import("../pi/host").then(({ createPiAiHost }) => createPiAiHost({
-    appKind: remoteAppKind(),
-    dataDir,
-  }));
-  return piHost;
+  if (piHost) return piHost;
+  const load: Promise<AiRunHost> = import("../pi/host")
+    .catch((error) => {
+      // Bun keeps a module that failed to load (a dependency missing while
+      // its folder was still being written, say) for the life of the
+      // process: importing it again replays the same error, so the rows say
+      // what does help.
+      const cause = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `The AI runtime did not load (${cause.split("\n")[0]!.trim().slice(0, 160)}). Restart the app to load it`,
+        { cause: error },
+      );
+    })
+    .then(({ createPiAiHost }) => createPiAiHost({
+      appKind: remoteAppKind(),
+      dataDir,
+    }))
+    .catch((error) => {
+      // Not kept, so the next request tries again: setting the runtime up can
+      // fail for a moment where its import cannot.
+      if (piHost === load) piHost = null;
+      throw error;
+    });
+  piHost = load;
+  return load;
 }
 
 /**
@@ -52,22 +72,26 @@ export function setupNativeAiRunHost(ctx: GloomPluginContext): void {
 
   const dataDir = ctx.getConfig().dataDir;
   setAiRunHostLoader(async () => {
+    let host: AiRunHost;
     try {
-      return await installAiRunHost(await loadPiAiHost(dataDir), {
-        catalogTimeoutMs: AI_STARTUP_READINESS_TIMEOUT_MS,
-        timeoutMessage: "In-app AI provider discovery timed out during startup",
-        onCatalogError(error) {
-          ctx.log.warn("In-app AI provider discovery could not finish during startup", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        },
-      });
+      host = await loadPiAiHost(dataDir);
     } catch (error) {
       ctx.log.warn("In-app AI providers could not be initialized", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return null;
+      // The runner shows the reason on the provider rows and loads it again.
+      throw error;
     }
+    // The import is done here, so the deadline covers only the catalog itself.
+    return installAiRunHost(host, {
+      catalogTimeoutMs: AI_STARTUP_READINESS_TIMEOUT_MS,
+      timeoutMessage: "In-app AI provider discovery timed out",
+      onCatalogError(error) {
+        ctx.log.warn("In-app AI provider discovery could not finish", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    });
   });
 
   // Nothing on screen has to ask first: provider discovery talks to the

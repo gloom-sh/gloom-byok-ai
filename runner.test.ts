@@ -2,16 +2,20 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   connectAiRuntimeProvider,
   disconnectAiRuntimeProvider,
+  ensureAiRunHost,
   getAiRuntimeCatalog,
+  getAiRuntimeCatalogLoad,
   getAiRuntimeCatalogSnapshot,
   installAiRunHost,
   runAiPrompt,
   setAiRunHost,
+  setAiRunHostLoader,
   setAiRuntimeCatalog,
   subscribeAiRuntimeCatalog,
   type AiRunHost,
   type AiRuntimeCatalog,
 } from "./runner";
+import { AI_PROVIDER_IDS } from "./providers";
 
 function catalog(connectionState: "connected" | "not_connected"): AiRuntimeCatalog {
   const connected = connectionState === "connected";
@@ -47,8 +51,127 @@ function catalog(connectionState: "connected" | "not_connected"): AiRuntimeCatal
 }
 
 afterEach(() => {
+  setAiRunHostLoader(null);
   setAiRunHost(null);
   setAiRuntimeCatalog({ providers: [], accounts: [], models: [] });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function idleHost(getCatalog: AiRunHost["getCatalog"]): AiRunHost {
+  return {
+    run: () => ({ done: Promise.resolve("unused"), cancel() {} }),
+    getCatalog,
+  };
+}
+
+/** Every provider listed, each giving `reason`: what a failed load shows instead of an empty list. */
+function expectFailedRows(reason: string): void {
+  const snapshot = getAiRuntimeCatalogSnapshot();
+  expect(snapshot.providers.map((provider) => provider.providerId)).toEqual([...AI_PROVIDER_IDS]);
+  for (const provider of snapshot.providers) {
+    expect(provider.status).toBe("check_failed");
+    expect(provider.unavailableReason).toBe(`${reason} Retrying.`);
+  }
+  expect(getAiRuntimeCatalogLoad()).toMatchObject({ state: "failed", reason });
+}
+
+describe("AI runtime catalog loading", () => {
+  test("a load that answers after its deadline still publishes, replacing the failure", async () => {
+    const answer = deferred<AiRuntimeCatalog>();
+    let calls = 0;
+    const installed = await installAiRunHost(idleHost(() => {
+      calls += 1;
+      return answer.promise;
+    }), {
+      catalogTimeoutMs: 5,
+      timeoutMessage: "AI discovery timed out",
+      retryDelaysMs: [60_000],
+    });
+
+    expect(installed.providers).toHaveLength(AI_PROVIDER_IDS.length);
+    expectFailedRows("Loading AI providers timed out.");
+
+    answer.resolve(catalog("connected"));
+    await Bun.sleep(0);
+    expect(getAiRuntimeCatalogSnapshot()).toEqual(catalog("connected"));
+    expect(getAiRuntimeCatalogLoad()).toEqual({ state: "ready" });
+    // Loaded: the pending retry is gone, and a pane opening asks nothing more.
+    await ensureAiRunHost();
+    expect(calls).toBe(1);
+  });
+
+  test("a late answer older than one that landed meanwhile is dropped", async () => {
+    const stale = deferred<AiRuntimeCatalog>();
+    const host = idleHost(() => stale.promise);
+    host.connect = async () => catalog("connected");
+    await installAiRunHost(host, {
+      catalogTimeoutMs: 5,
+      timeoutMessage: "AI discovery timed out",
+      retryDelaysMs: [60_000],
+    });
+    await connectAiRuntimeProvider("openai-codex");
+
+    stale.resolve(catalog("not_connected"));
+    await Bun.sleep(0);
+    expect(getAiRuntimeCatalogSnapshot().accounts[0]?.connectionState).toBe("connected");
+    expect(getAiRuntimeCatalogLoad()).toEqual({ state: "ready" });
+  });
+
+  test("a failed load is retried with backoff, and at once when a pane or settings ask", async () => {
+    const outcomes: Array<() => Promise<AiRuntimeCatalog>> = [
+      () => Promise.reject(new Error("Backend not ready.\n    at stack frame")),
+      () => Promise.reject(new Error("Still starting")),
+      async () => catalog("connected"),
+    ];
+    let calls = 0;
+    const errors: unknown[] = [];
+    await installAiRunHost(idleHost(() => outcomes[calls++]!()), {
+      catalogTimeoutMs: 1_000,
+      timeoutMessage: "AI discovery timed out",
+      onCatalogError: (error) => errors.push(error),
+      retryDelaysMs: [20, 60_000],
+    });
+    expect(calls).toBe(1);
+    expectFailedRows("Loading AI providers failed: Backend not ready.");
+
+    // The first backoff step retries by itself.
+    for (let waited = 0; calls < 2 && waited < 1_000; waited += 5) await Bun.sleep(5);
+    await Bun.sleep(0);
+    expect(calls).toBe(2);
+    expectFailedRows("Loading AI providers failed: Still starting.");
+
+    // The next step is a minute away; opening a pane or AI settings does not wait for it.
+    await ensureAiRunHost();
+    expect(calls).toBe(3);
+    expect(getAiRuntimeCatalogSnapshot()).toEqual(catalog("connected"));
+    expect(getAiRuntimeCatalogLoad()).toEqual({ state: "ready" });
+    expect(errors).toHaveLength(2);
+  });
+
+  test("a host that fails to load is loaded again rather than kept failed", async () => {
+    let loads = 0;
+    setAiRunHostLoader(async () => {
+      loads += 1;
+      if (loads === 1) throw new Error("Cannot find module 'partial-json'");
+      return installAiRunHost(idleHost(async () => catalog("connected")), {
+        catalogTimeoutMs: 1_000,
+        timeoutMessage: "AI discovery timed out",
+      });
+    });
+
+    await ensureAiRunHost();
+    expectFailedRows("Loading AI providers failed: Cannot find module 'partial-json'.");
+
+    await ensureAiRunHost();
+    expect(loads).toBe(2);
+    expect(getAiRuntimeCatalogSnapshot()).toEqual(catalog("connected"));
+    expect(getAiRuntimeCatalogLoad()).toEqual({ state: "ready" });
+  });
 });
 
 describe("AI runtime catalog", () => {
@@ -126,13 +249,15 @@ describe("AI runner", () => {
       catalogTimeoutMs: 5,
       timeoutMessage: "AI discovery timed out",
       onCatalogError: (error) => catalogErrors.push(error),
+      retryDelaysMs: [60_000],
     });
 
     await expect(runAiPrompt({
       providerId: "anthropic",
       prompt: "hello",
     }).done).resolves.toBe("available");
-    await expect(installation).resolves.toEqual({ providers: [], accounts: [], models: [] });
+    await installation;
+    expectFailedRows("Loading AI providers timed out.");
     expect(catalogErrors).toHaveLength(1);
     expect(catalogErrors[0]).toMatchObject({ message: "AI discovery timed out" });
   });
