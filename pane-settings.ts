@@ -43,6 +43,10 @@ export interface AiSettingsProvider {
 export interface AiAccountSettingRow {
   providerId: string;
   providerLabel: string;
+  /** A sign-in (the default) or the provider's API key: each has its own row. */
+  kind?: "account" | "api_key";
+  /** Defaults to `<provider> account`. */
+  label?: string;
   description: string;
   actionLabel: string;
   disabled?: boolean;
@@ -293,12 +297,13 @@ export function buildAiPaneSettingsDef(options: BuildAiPaneSettingsOptions): Pan
   }
 
   for (const account of options.accountRows ?? []) {
+    const apiKey = account.kind === "api_key";
     fields.push({
-      key: `account:${account.providerId}`,
-      label: `${account.providerLabel} account`,
+      key: `${apiKey ? "apiKey" : "account"}:${account.providerId}`,
+      label: account.label ?? `${account.providerLabel} account`,
       description: account.description,
       type: "action",
-      actionId: `ai:account:${account.providerId}`,
+      actionId: `ai:${apiKey ? "api-key" : "account"}:${account.providerId}`,
       actionLabel: account.actionLabel,
       disabled: account.disabled,
       action: account.action,

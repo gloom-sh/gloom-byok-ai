@@ -166,7 +166,7 @@ describe("AI plugin shared provider settings", () => {
     expect(disconnectCalls).toEqual(["anthropic"]);
     expect(getAiRuntimeCatalog()).toEqual(disconnectedCatalog);
     expect(notifications.at(-1)).toMatchObject({
-      body: "Claude is disconnected from Gloomberb.",
+      body: "Claude is disconnected from Gloom.",
       type: "success",
     });
     expect(notifications.at(-1)?.body).not.toContain("fallback");
@@ -219,7 +219,7 @@ describe("AI plugin shared provider settings", () => {
 
     expect(accountRow()).toBeUndefined();
     expect(notes).toEqual([{ status: "Disconnecting…", tone: "warning" }]);
-    expect(toasts).toEqual([{ body: "OpenRouter is disconnected from Gloomberb.", type: "success" }]);
+    expect(toasts).toEqual([{ body: "OpenRouter is disconnected from Gloom.", type: "success" }]);
   });
 
   test("on a host that cannot say it on the row, device codes from the sign-in stream are toasts", async () => {
@@ -368,6 +368,105 @@ describe("AI plugin shared provider settings", () => {
     finish();
     await again;
     expect(toasts.at(-1)).toMatchObject({ body: "GitHub Copilot is connected.", type: "success" });
+  });
+
+  test("an API key is asked for in the host's masked field and goes only to the runtime, which checks and saves it", async () => {
+    const FAKE_KEY = "fake-gemini-key-for-tests-0001";
+    const withGoogleKey = (state: "none" | "saved"): AiRuntimeCatalog => {
+      const base = catalog(state === "saved" ? ["google"] : []);
+      return {
+        ...base,
+        accounts: base.accounts.map((account) => account.providerId !== "google" ? account : {
+          ...account,
+          connectionLabel: state === "saved" ? "Connected with an API key saved in Gloom" : "Not connected.",
+          ...(state === "saved" ? { credentialType: "api_key" as const, credentialSource: "stored credential" } : {}),
+          authMethods: [{ type: "api_key", label: "Gemini API key", canLogin: true, keyPage: "aistudio.google.com/apikey" }],
+        }),
+      };
+    };
+    setAiRuntimeCatalog(withGoogleKey("none"));
+    const saved: Array<[string, string]> = [];
+    let rejectKey = true;
+    setAiRunHost({
+      run: () => ({ done: Promise.resolve("unused"), cancel() {} }),
+      saveApiKey: async (providerId, apiKey) => {
+        saved.push([providerId, apiKey]);
+        if (rejectKey) throw new Error("Google Gemini did not accept this API key.");
+        return withGoogleKey("saved");
+      },
+    });
+    const { config, panes, setCalls } = setupPlugin();
+    const workspacePane = panes.find((pane) => pane.id === "local-agent-workspace");
+    const settingsContext = {
+      config,
+      layout: config.layout,
+      paneId: "agent-pane",
+      paneType: "local-agent-workspace",
+      pane: { instanceId: "agent-pane", paneId: "local-agent-workspace", title: "AI Agent" },
+      settings: {},
+      paneState: {},
+      activeTicker: null,
+      activeCollectionId: null,
+    };
+    const keyRow = () => (
+      typeof workspacePane?.settings === "function" ? workspacePane.settings(settingsContext) : null
+    )?.fields.find((entry) => entry.key === "apiKey:google");
+    const field = keyRow();
+    if (field?.type !== "action") throw new Error("Expected the Gemini API key action");
+    expect(field).toMatchObject({
+      label: "Gemini API key",
+      description: "Paste a key from aistudio.google.com/apikey.",
+      actionLabel: "Add key",
+    });
+
+    const prompts: unknown[] = [];
+    const said: unknown[] = [];
+    const run = (target = keyRow(), promptSecret?: (prompt: unknown) => Promise<string | null>) => {
+      if (target?.type !== "action") throw new Error("Expected the Gemini API key action");
+      return target.action({
+        ...settingsContext,
+        surface: "pane-dialog",
+        close() {},
+        openCommandBar() {},
+        notify(notification: unknown) { said.push(notification); },
+        setRowNote(note: unknown) { said.push(note); return true; },
+        ...(promptSecret ? { promptSecret } : {}),
+      } as any);
+    };
+
+    // A host without a masked field is never asked for the key in a plain one.
+    await run(field);
+    expect(said).toEqual([{
+      status: "Update Gloom",
+      text: "Update Gloom to add the Google Gemini key here, or set it in the environment.",
+      tone: "warning",
+    }]);
+    said.length = 0;
+
+    // Dismissed: nothing is checked or saved.
+    await run(field, async () => null);
+    expect(saved).toEqual([]);
+    expect(said).toEqual([]);
+
+    // Rejected: the row says why, in words that never quote the key.
+    await run(field, async (prompt) => { prompts.push(prompt); return FAKE_KEY; });
+    expect(prompts).toEqual([{ title: "Gemini API key", description: "Make one at aistudio.google.com/apikey.", placeholder: "Paste the key" }]);
+    expect(said).toEqual([
+      { status: "Checking…", text: "Checking the key with Google Gemini.", tone: "warning" },
+      { status: "Key not saved", text: "Google Gemini did not accept this API key.", tone: "negative" },
+    ]);
+
+    rejectKey = false;
+    said.length = 0;
+    await run(field, async () => FAKE_KEY);
+    expect(saved).toEqual([["google", FAKE_KEY], ["google", FAKE_KEY]]);
+    expect(said.at(-1)).toBeNull();
+    expect(keyRow()).toMatchObject({
+      description: "Connected with an API key saved in Gloom",
+      actionLabel: "Remove",
+    });
+    // The key went to the runtime and nowhere else: not into settings, config or any message.
+    expect(JSON.stringify([said, prompts, setCalls, config, getAiRuntimeCatalog()])).not.toContain(FAKE_KEY);
   });
 
   test("opens the Agent pane directly while keeping every adapter in shared settings", async () => {
