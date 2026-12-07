@@ -14,7 +14,16 @@ import type {
   RemoteControlResponse,
 } from "gloomberb/remote";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
-import type { AiRuntimeCatalog } from "../runner";
+import { setCapabilityStreamClient } from "gloomberb/capabilities";
+import { createBridgeAiRunHost } from "../host/bridge";
+import { createAiRunnerCapability } from "../host/capability";
+import {
+  getAiRuntimeCatalog,
+  saveAiRuntimeApiKey,
+  setAiRunHost,
+  setAiRuntimeCatalog,
+  type AiRuntimeCatalog,
+} from "../runner";
 import { createPiAiHost, toAiRuntimeCatalog } from "./host";
 import { createGloomberbPiModels } from "./providers";
 import { PiAiRuntime, type PiProviderSummary } from "./runtime";
@@ -39,7 +48,10 @@ function createHostFixture(sendRemoteRequest?: (
 }
 
 /** A runtime with Google's real API-key auth over an in-memory credential store, and a stand-in for the key check. */
-function apiKeyHostFixture(env: Record<string, string>, answer: () => Promise<Response>) {
+function apiKeyHostFixture(
+  env: Record<string, string>,
+  answer: (url: string, init?: RequestInit) => Promise<Response>,
+) {
   const credentials = new InMemoryCredentialStore();
   const models = createGloomberbPiModels({
     credentials,
@@ -53,7 +65,7 @@ function apiKeyHostFixture(env: Record<string, string>, answer: () => Promise<Re
     runtime: new PiAiRuntime({ models }),
     fetch: (async (url: string, init?: RequestInit) => {
       requests.push({ url: String(url), key: new Headers(init?.headers).get("x-goog-api-key") });
-      return answer();
+      return answer(String(url), init);
     }) as typeof fetch,
   });
   const account = (catalog: AiRuntimeCatalog) => catalog.accounts.find((entry) => entry.providerId === "google");
@@ -308,6 +320,8 @@ describe("Pi AI host catalog and account connection", () => {
       // Providers quote part of a key back; only the status is read.
       [async () => new Response(`{"error":"API key ${FAKE_KEY} not valid"}`, { status: 400 }), "Google Gemini did not accept this API key."],
       [async () => new Response("{}", { status: 503 }), "generativelanguage.googleapis.com answered 503 when checking the key, so it was not saved. Try again later."],
+      // Rate limited: the provider said nothing about the key.
+      [async () => new Response("{}", { status: 429 }), "generativelanguage.googleapis.com is limiting requests, so the key could not be checked and was not saved. Try again in a minute."],
       [async () => { throw new TypeError(`fetch failed for ${FAKE_KEY}`); }, "Could not reach generativelanguage.googleapis.com to check the key, so it was not saved. Check the connection and try again."],
     ];
     for (const [answer, reason] of failures) {
@@ -320,6 +334,92 @@ describe("Pi AI host catalog and account connection", () => {
     const fixture = apiKeyHostFixture({}, async () => new Response("{}", { status: 200 }));
     await expect(fixture.host.saveApiKey!("google", `${FAKE_KEY} ${FAKE_KEY}`)).rejects.toThrow("Paste the key alone.");
     expect(fixture.requests).toEqual([]);
+  });
+
+  test("a key that cannot be checked leaves the credential already saved untouched", async () => {
+    let status = 200;
+    const fixture = apiKeyHostFixture({}, async () => new Response("{}", { status }));
+    await fixture.host.saveApiKey!("google", "fake-gemini-key-for-tests-0004");
+    status = 429;
+    await expect(fixture.host.saveApiKey!("google", "fake-gemini-key-for-tests-0005")).rejects.toThrow("is limiting requests");
+    expect(await fixture.credentials.read("google")).toEqual({ type: "api_key", key: "fake-gemini-key-for-tests-0004" });
+  });
+
+  test("a redirect is not followed, so the key's header never reaches a second address", async () => {
+    const FAKE_KEY = "fake-gemini-key-for-tests-0006";
+    const elsewhere: Array<string | null> = [];
+    const target = Bun.serve({
+      port: 0,
+      fetch(request) {
+        elsewhere.push(request.headers.get("x-goog-api-key"));
+        return new Response("{}");
+      },
+    });
+    const origin = Bun.serve({
+      port: 0,
+      fetch: () => new Response(null, { status: 302, headers: { location: `http://127.0.0.1:${target.port}/models` } }),
+    });
+    try {
+      // Bun's own fetch, sent to a local origin that redirects to another port.
+      const fixture = apiKeyHostFixture({}, (_url, init) => fetch(`http://127.0.0.1:${origin.port}/models`, init));
+      await expect(fixture.host.saveApiKey!("google", FAKE_KEY)).rejects.toThrow(
+        "generativelanguage.googleapis.com answered with a redirect, so the key was not checked or saved. Try again later.",
+      );
+      expect(fixture.requests).toHaveLength(1);
+      expect(elsewhere).toEqual([]);
+      expect(await fixture.credentials.read("google")).toBeUndefined();
+    } finally {
+      origin.stop(true);
+      target.stop(true);
+    }
+  });
+
+  test("on the desktop, the key crosses to the Bun process only as the saveApiKey payload, and nothing that comes back holds it", async () => {
+    const FAKE_KEY = "fake-gemini-key-for-tests-0007";
+    let status = 401;
+    const fixture = apiKeyHostFixture({}, async () => new Response(`{"error":"bad key ${FAKE_KEY}"}`, { status }));
+    const capability = createAiRunnerCapability(async () => fixture.host);
+    const crossings: string[] = [];
+    const answers: string[] = [];
+    const printed: string[] = [];
+    const consoleMethods = ["log", "info", "warn", "error", "debug"] as const;
+    const originals = consoleMethods.map((name) => console[name]);
+    // The view's client, as the RPC carries it: JSON both ways.
+    setCapabilityStreamClient({
+      async invoke<T>(capabilityId: string, operationId: string, payload: unknown): Promise<T> {
+        const sent = JSON.stringify(payload);
+        crossings.push(`${capabilityId}.${operationId}${sent.includes(FAKE_KEY) ? " with the key" : ""}`);
+        try {
+          const result = await capability.operations[operationId]!.handler!(JSON.parse(sent), {} as never);
+          answers.push(JSON.stringify(result));
+          return JSON.parse(JSON.stringify(result)) as T;
+        } catch (error) {
+          answers.push(error instanceof Error ? error.message : String(error));
+          throw new Error(error instanceof Error ? error.message : String(error));
+        }
+      },
+      subscribe() {
+        throw new Error("Saving a key does not stream.");
+      },
+    });
+    for (const name of consoleMethods) console[name] = (...args: unknown[]) => { printed.push(args.map(String).join(" ")); };
+    try {
+      setAiRunHost(createBridgeAiRunHost());
+      const rejected = await saveAiRuntimeApiKey("google", FAKE_KEY).then(() => null, (error: Error) => error.message);
+      expect(rejected).toBe("Google Gemini did not accept this API key.");
+      expect(await fixture.credentials.read("google")).toBeUndefined();
+
+      status = 200;
+      await saveAiRuntimeApiKey("google", FAKE_KEY);
+      expect(await fixture.credentials.read("google")).toEqual({ type: "api_key", key: FAKE_KEY });
+      expect(crossings).toEqual(["ai.runner.saveApiKey with the key", "ai.runner.saveApiKey with the key"]);
+      expect(JSON.stringify([answers, printed, getAiRuntimeCatalog()])).not.toContain(FAKE_KEY);
+    } finally {
+      consoleMethods.forEach((name, index) => { console[name] = originals[index]!; });
+      setCapabilityStreamClient(null);
+      setAiRunHost(null);
+      setAiRuntimeCatalog({ providers: [], accounts: [], models: [] });
+    }
   });
 
   test("takes in the app only the keys it can check", () => {

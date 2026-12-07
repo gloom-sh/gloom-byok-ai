@@ -86,6 +86,9 @@ export async function verifyApiKey(
     const response = await (options.fetch ?? fetch)(check.url, {
       method: "GET",
       headers: { accept: "application/json", ...check.headers(apiKey) },
+      // A redirect is not followed: following it would send the key's header
+      // to wherever it points. It fails the check below instead.
+      redirect: "manual",
       signal: AbortSignal.timeout(options.timeoutMs ?? API_KEY_CHECK_TIMEOUT_MS),
     });
     status = response.status;
@@ -97,10 +100,18 @@ export async function verifyApiKey(
       ? `${host} did not answer in time, so the key was not saved. Try again.`
       : `Could not reach ${host} to check the key, so it was not saved. Check the connection and try again.`);
   }
-  // A key over its quota or rate limit is still a key the provider knows.
-  if ((status >= 200 && status < 300) || status === 429) return;
+  if (status >= 200 && status < 300) return;
   if (status === 400 || status === 401 || status === 403) {
     throw new Error(`${providerLabel} did not accept this API key.`);
+  }
+  // A manual redirect answers 3xx (or 0 where it is opaque): the key was not checked.
+  if (status === 0 || (status >= 300 && status < 400)) {
+    throw new Error(`${host} answered with a redirect, so the key was not checked or saved. Try again later.`);
+  }
+  // Rate limited: the provider said nothing about the key, so it is not saved
+  // over a credential that works.
+  if (status === 429) {
+    throw new Error(`${host} is limiting requests, so the key could not be checked and was not saved. Try again in a minute.`);
   }
   throw new Error(`${host} answered ${status} when checking the key, so it was not saved. Try again later.`);
 }
